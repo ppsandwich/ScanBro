@@ -843,7 +843,7 @@ fn decode_code128_symbol_e2e(w: [f32; 6]) -> Option<(u8, f32)> {
         }
     }
 
-    if best_err <= 1.45 {
+    if best_err <= 1.20 {
         Some((best_sym, best_err))
     } else {
         None
@@ -956,7 +956,11 @@ fn decode_code128(runs: &[Run]) -> Option<RawDecode> {
         };
 
         let mean_err = err_sum / codes.len() as f32;
-        let conf = (1.0 - mean_err / 1.6).clamp(0.45, 0.99);
+        let max_mean_err = if codes.len() <= 6 { 0.55 } else { 0.72 };
+        if mean_err > max_mean_err {
+            continue;
+        }
+        let conf = (1.0 - mean_err / 1.4).clamp(0.45, 0.99);
         let gs1_elements = if decoded.is_gs1 {
             parse_gs1(&decoded.text)
         } else {
