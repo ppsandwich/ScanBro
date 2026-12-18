@@ -1,0 +1,11 @@
+[package]
+name = "scanbro-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage 4 Tier 1 E2E and Tier 2 Soft-Decision Viterbi, 1D Deconvolution, Half-Code Stitching, and Quality Grader"
+
+[dependencies]
+scanbro-types = { path = "../scanbro-types" }
+scanbro-symbologies = { path = "../scanbro-symbologies" }
+scanbro-signal = { path = "../scanbro-signal" }

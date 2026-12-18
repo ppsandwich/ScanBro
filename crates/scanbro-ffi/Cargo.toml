@@ -1,0 +1,15 @@
+[package]
+name = "scanbro-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy C-ABI and Android JNI bridge for ScanBro iOS (SwiftUI/AVFoundation) and Android (Compose/Camera2)"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+scanbro-core = { path = "../scanbro-core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

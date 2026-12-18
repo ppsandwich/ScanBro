@@ -1,0 +1,9 @@
+[package]
+name = "scanbro-signal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage 3 oriented multi-scanline extraction, glare masking, projective/cylindrical rectification, and envelope normalization"
+
+[dependencies]
+scanbro-types = { path = "../scanbro-types" }

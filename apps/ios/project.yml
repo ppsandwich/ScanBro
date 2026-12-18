@@ -1,0 +1,27 @@
+name: ScanBro
+options:
+  bundleIdPrefix: dev.scanbro
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+
+targets:
+  ScanBro:
+    type: application
+    platform: iOS
+    sources:
+      - path: ScanBro
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.scanbro.ios
+        INFOPLIST_FILE: ScanBro/Info.plist
+        SWIFT_VERSION: "5.9"
+        ENABLE_BITCODE: NO
+    dependencies:
+      - framework: Frameworks/ScanBroFFI.xcframework
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreHaptics.framework
+      - sdk: libsqlite3.tbd

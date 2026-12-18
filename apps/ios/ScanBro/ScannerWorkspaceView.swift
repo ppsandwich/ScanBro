@@ -1,0 +1,414 @@
+import AVFoundation
+import PhotosUI
+import SwiftUI
+
+private let accentLime = Color(red: 0.78, green: 0.96, blue: 0.25)
+private let accentAmber = Color(red: 1.0, green: 0.72, blue: 0.30)
+
+/// Complete ScanBro iOS Capture Workspace (PRD Section 7 & 8):
+/// Split live viewfinder + large monospace one-scan-per-line textarea with per-scan
+/// Undo / Redo, one-tap Copy, live AR polygons, Multi-Barcode Tap-to-Pick, Crosshair aim,
+/// X-Ray Scan Lab oscilloscope, PhotosPicker Gallery Rescue, and Offline History/GS1 Inspector.
+struct ScannerWorkspaceView: View {
+    @StateObject private var camera = CameraController()
+    @State private var copiedBanner: String?
+    @State private var showInspectorSheet = false
+    @State private var selectedPhoto: PhotosPickerItem?
+
+    var body: some View {
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            Group {
+                if isLandscape {
+                    HStack(spacing: 0) {
+                        viewfinderPane.frame(width: geo.size.width * 0.48)
+                        bufferPane
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        viewfinderPane.frame(height: geo.size.height * 0.46)
+                        bufferPane
+                    }
+                }
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .onAppear { camera.start() }
+        .onDisappear { camera.stop() }
+        .onChange(of: selectedPhoto) { item in
+            guard let item = item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let uiImage = UIImage(data: data) {
+                    camera.rescuePhoto(uiImage)
+                }
+            }
+        }
+        .sheet(isPresented: $showInspectorSheet) {
+            InspectorSheetView(camera: camera)
+                .presentationDetents([.medium, .large])
+        }
+    }
+
+    private var viewfinderPane: some View {
+        ZStack {
+            CameraPreviewView(session: camera.session)
+                .ignoresSafeArea(edges: .top)
+
+            // Oriented AR polygon + optional crosshair overlay
+            ArPolygonOverlay(snapshot: camera.snapshot, crosshairMode: camera.crosshairMode)
+                .allowsHitTesting(false)
+
+            // Top utility chip strip
+            VStack {
+                HStack(spacing: 6) {
+                    modeChip("X-Ray", active: camera.xrayEnabled) { camera.toggleXRay() }
+                    modeChip("Pick", active: camera.tapToPickMode) { camera.togglePickMode() }
+                    modeChip("Aim", active: camera.crosshairMode) { camera.toggleCrosshair() }
+
+                    PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                        Text("Photo")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.72))
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    modeChip("Lab", active: false) { showInspectorSheet = true }
+                    Spacer()
+
+                    if let banner = copiedBanner {
+                        Text(banner)
+                            .font(.system(.caption, design: .monospaced).weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(accentLime)
+                            .foregroundColor(.black)
+                            .clipShape(Capsule())
+                    }
+                }
+                .padding(10)
+
+                Spacer()
+
+                // Smart non-nagging coaching cue
+                if let cue = camera.snapshot.coaching_cue {
+                    Text(cue)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .foregroundColor(accentAmber)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.78))
+                        .clipShape(Capsule())
+                }
+
+                Spacer()
+
+                // Multi-Barcode Tap-to-Pick floating pills
+                if camera.tapToPickMode && !camera.snapshot.results.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(camera.snapshot.results.prefix(4)) { item in
+                            Button(action: { camera.pickBarcode(item) }) {
+                                HStack(spacing: 8) {
+                                    Text("+ \(item.payload)")
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                        .foregroundColor(accentLime)
+                                    Text(item.symbology)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.gray)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color(white: 0.10).opacity(0.92))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+
+                // Live X-Ray Scan Lab oscilloscope HUD
+                if camera.xrayEnabled, let xr = camera.snapshot.xray {
+                    XRayHudView(xray: xr)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                }
+            }
+        }
+    }
+
+    private var bufferPane: some View {
+        VStack(spacing: 0) {
+            // Primary one-handed toolbar
+            HStack(spacing: 8) {
+                Button(action: { camera.undo() }) {
+                    Label("Undo", systemImage: "arrow.uturn.backward")
+                        .labelStyle(.titleOnly)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .frame(minWidth: 48, minHeight: 44)
+                }
+                .disabled(!camera.canUndo)
+                .opacity(camera.canUndo ? 1.0 : 0.35)
+                .accessibilityLabel("Undo last scan")
+
+                Button(action: { camera.redo() }) {
+                    Label("Redo", systemImage: "arrow.uturn.forward")
+                        .labelStyle(.titleOnly)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .frame(minWidth: 48, minHeight: 44)
+                }
+                .disabled(!camera.canRedo)
+                .opacity(camera.canRedo ? 1.0 : 0.35)
+                .accessibilityLabel("Redo scan")
+
+                Spacer()
+
+                Text("\(camera.scanCount)")
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.14))
+                    .clipShape(Capsule())
+
+                Button(action: { camera.togglePause() }) {
+                    Image(systemName: camera.paused ? "play.fill" : "pause.fill")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(camera.paused ? "Resume camera" : "Pause camera")
+
+                Button(action: { camera.clear() }) {
+                    Image(systemName: "trash")
+                        .foregroundColor(Color(red: 1.0, green: 0.54, blue: 0.50))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Clear all scans")
+
+                Button(action: {
+                    let count = camera.copyToClipboard()
+                    copiedBanner = "Copied \(count) scan\(count == 1 ? "" : "s")"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        copiedBanner = nil
+                    }
+                }) {
+                    Text("Copy")
+                        .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(accentLime)
+                        .foregroundColor(.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .accessibilityLabel("Copy all scans to clipboard")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(white: 0.11))
+            .foregroundColor(.white)
+
+            // Compact latest-scan telemetry strip
+            if let latest = camera.latestDecoded {
+                Button(action: { showInspectorSheet = true }) {
+                    HStack(spacing: 8) {
+                        Text("\(latest.symbology) · \(latest.tier)")
+                            .foregroundColor(accentLime)
+                        if !latest.grade.isEmpty {
+                            Text("Grade \(latest.grade)")
+                                .foregroundColor(.gray)
+                        }
+                        if !latest.gs1.isEmpty {
+                            Text("GS1 (\(latest.gs1.count) AIs)")
+                                .foregroundColor(accentAmber)
+                        }
+                        Spacer()
+                    }
+                    .font(.system(size: 11, design: .monospaced))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color(white: 0.09))
+                }
+            }
+
+            // Large scrollable monospace textarea (one scan per line)
+            TextEditor(text: Binding(
+                get: { camera.scanText },
+                set: { newVal in
+                    camera.scanText = newVal
+                    camera.applyManualEdit(newVal)
+                }
+            ))
+            .font(.system(size: 16, weight: .regular, design: .monospaced))
+            .scrollContentBackground(.hidden)
+            .background(Color(white: 0.07))
+            .foregroundColor(.white)
+            .padding(.horizontal, 8)
+            .accessibilityLabel("Scanned barcodes, one per line")
+        }
+        .background(Color(white: 0.07))
+    }
+
+    private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(active ? accentLime : Color.black.opacity(0.72))
+                .foregroundColor(active ? .black : .white)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+
+private struct ArPolygonOverlay: View {
+    let snapshot: FrameSnapshot
+    let crosshairMode: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            for obb in snapshot.obbs where obb.corners.count == 4 {
+                var path = Path()
+                path.move(to: CGPoint(x: CGFloat(obb.corners[0][0]) * size.width, y: CGFloat(obb.corners[0][1]) * size.height))
+                for i in 1..<4 {
+                    path.addLine(to: CGPoint(x: CGFloat(obb.corners[i][0]) * size.width, y: CGFloat(obb.corners[i][1]) * size.height))
+                }
+                path.closeSubpath()
+                ctx.stroke(path, with: .color(accentAmber.opacity(0.65)), lineWidth: 2)
+            }
+
+            for res in snapshot.results where res.polygon.count == 4 {
+                var path = Path()
+                path.move(to: CGPoint(x: CGFloat(res.polygon[0][0]) * size.width, y: CGFloat(res.polygon[0][1]) * size.height))
+                for i in 1..<4 {
+                    path.addLine(to: CGPoint(x: CGFloat(res.polygon[i][0]) * size.width, y: CGFloat(res.polygon[i][1]) * size.height))
+                }
+                path.closeSubpath()
+                ctx.stroke(path, with: .color(accentLime), lineWidth: 3.5)
+            }
+
+            if crosshairMode {
+                let cx = size.width * 0.5
+                let cy = size.height * 0.5
+                let r: CGFloat = 18
+                var cross = Path()
+                cross.move(to: CGPoint(x: cx - r, y: cy))
+                cross.addLine(to: CGPoint(x: cx + r, y: cy))
+                cross.move(to: CGPoint(x: cx, y: cy - r))
+                cross.addLine(to: CGPoint(x: cx, y: cy + r))
+                ctx.stroke(cross, with: .color(accentLime), lineWidth: 2)
+            }
+        }
+    }
+}
+
+private struct XRayHudView: View {
+    let xray: XRaySnapshot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("X-RAY · \(xray.tier.isEmpty ? "SCAN" : xray.tier) · Grade \(xray.grade.isEmpty ? "-" : xray.grade)")
+                    .foregroundColor(accentLime)
+                    .fontWeight(.bold)
+                Spacer()
+                Text(String(format: "X=%.1fpx σ=%.1f Glare=%d%% %dms", xray.x_dim_px, xray.blur_sigma_px, Int(xray.glare_ratio * 100), xray.latency_us / 1000))
+                    .foregroundColor(.gray)
+            }
+            .font(.system(size: 10, design: .monospaced))
+
+            Canvas { ctx, size in
+                guard xray.waveform.count >= 2 else { return }
+                var path = Path()
+                let step = size.width / CGFloat(xray.waveform.count - 1)
+                for (i, v) in xray.waveform.enumerated() {
+                    let x = CGFloat(i) * step
+                    let y = size.height * (1.0 - CGFloat(min(max(v, 0), 1)))
+                    if i == 0 { path.move(to: CGPoint(x: x, y: y)) } else { path.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                ctx.stroke(path, with: .color(accentLime), lineWidth: 1.8)
+            }
+            .frame(height: 44)
+        }
+        .padding(8)
+        .background(Color.black.opacity(0.82))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct InspectorSheetView: View {
+    @ObservedObject var camera: CameraController
+    @State private var query = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let latest = camera.latestDecoded, !latest.gs1.isEmpty {
+                    Section("GS1 Application Identifiers") {
+                        ForEach(latest.gs1) { el in
+                            HStack {
+                                Text("(\(el.ai)) \(el.label)").font(.caption).foregroundColor(accentAmber)
+                                Spacer()
+                                Text(el.value).font(.system(.caption, design: .monospaced))
+                            }
+                        }
+                    }
+                }
+
+                Section("Deduplication Policy") {
+                    Picker("Policy", selection: Binding(
+                        get: { camera.dedupPolicy },
+                        set: { camera.setDedupPolicy($0) }
+                    )) {
+                        Text("Hold-Lock + 1.5s Cooldown").tag(UInt8(0))
+                        Text("Unique Values Only").tag(UInt8(1))
+                        Text("Pause After Each Scan").tag(UInt8(2))
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("Offline Export (Share Sheet)") {
+                    HStack(spacing: 12) {
+                        ShareLink(item: camera.exportPayload(format: "txt")) { Text("Share TXT") }
+                        ShareLink(item: camera.exportPayload(format: "csv")) { Text("Share CSV") }
+                        ShareLink(item: camera.exportPayload(format: "json")) { Text("Share JSON") }
+                    }
+                    .font(.system(.subheadline, design: .monospaced))
+                }
+
+                Section("Offline Scan History") {
+                    TextField("Search payloads or symbology...", text: $query)
+                        .onChange(of: query) { q in camera.searchHistory(q) }
+                    ForEach(camera.historyRecords) { rec in
+                        HStack {
+                            Text(rec.payload).font(.system(.subheadline, design: .monospaced))
+                            Spacer()
+                            Text("\(rec.symbology) · \(rec.tier)")
+                                .font(.caption2)
+                                .foregroundColor(.gray)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("ScanBro Lab & History")
+        }
+    }
+}
+
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+
+    func makeUIView(context: Context) -> PreviewUIView {
+        let view = PreviewUIView()
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
+
+    final class PreviewUIView: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "scanbro-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage 5 multi-frame temporal waveform super-resolution, LLR fusion, zero-misread consensus, and camera directives"
+
+[dependencies]
+scanbro-types = { path = "../scanbro-types" }
+scanbro-signal = { path = "../scanbro-signal" }
+scanbro-decode = { path = "../scanbro-decode" }
+scanbro-symbologies = { path = "../scanbro-symbologies" }

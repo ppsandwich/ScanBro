@@ -1,0 +1,4 @@
+module ScanBroFFI {
+    header "scanbro.h"
+    export *
+}

@@ -1,0 +1,9 @@
+[package]
+name = "scanbro-symbologies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "1D barcode symbology specifications, tables, checksums, encoders, and GS1 AI parser"
+
+[dependencies]
+scanbro-types = { path = "../scanbro-types" }

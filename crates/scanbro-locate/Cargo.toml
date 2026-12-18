@@ -1,0 +1,9 @@
+[package]
+name = "scanbro-locate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage 2A 360-degree Structure Tensor and gradient anisotropy 1D barcode localizer"
+
+[dependencies]
+scanbro-types = { path = "../scanbro-types" }

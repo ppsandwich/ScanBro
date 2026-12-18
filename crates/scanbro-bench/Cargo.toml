@@ -1,0 +1,11 @@
+[package]
+name = "scanbro-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI benchmark runner, real public dataset evaluator, synthetic degradation generator, and zero-misread fuzzer for ScanBro"
+
+[dependencies]
+scanbro-core = { path = "../scanbro-core" }
+scanbro-symbologies = { path = "../scanbro-symbologies" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "pnm"] }
