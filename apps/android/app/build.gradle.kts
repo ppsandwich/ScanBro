@@ -12,8 +12,8 @@ android {
         applicationId = "dev.scanbro.app"
         minSdk = 26 // Android 8.0+: broad device support + Camera2 + VibrationEffect
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 6
+        versionName = "0.1.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

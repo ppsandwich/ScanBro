@@ -30,6 +30,19 @@ use scanbro_locate::{locate_barcodes, locate_barcodes_multiscale, LocatorScratch
 use scanbro_signal::{extract_signal, ExtractedSignal};
 use std::time::Instant;
 
+/// Optional normalized `[0.0, 1.0]` sensor-space scan box + red laser-line orientation (radians).
+/// When configured, `process_video_frame` restricts localization and direct laser-line extraction
+/// strictly inside this bounded area for faster decoding and zero background clutter.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Orientation of the user-facing red laser line in raw sensor coordinates (radians).
+    pub laser_angle_rad: f32,
+}
+
 /// Top-level configuration for `BroEngine`.
 #[derive(Debug, Clone)]
 pub struct BroConfig {
@@ -45,6 +58,8 @@ pub struct BroConfig {
     pub compute_quality_grade: bool,
     /// Enable on-demand RGB/PCA channel fallback when RGB plane is provided and luma fails.
     pub enable_chroma_fallback: bool,
+    /// Optional bounded scan box + red laser-line guide in normalized sensor coordinates.
+    pub scan_region: Option<ScanRegion>,
 }
 
 impl Default for BroConfig {
@@ -58,6 +73,7 @@ impl Default for BroConfig {
             enable_xray: false,
             compute_quality_grade: true,
             enable_chroma_fallback: true,
+            scan_region: None,
         }
     }
 }
@@ -108,6 +124,11 @@ impl BroEngine {
         self.camera_policy.reset();
     }
 
+    /// Restrict live video scanning to a normalized `[0.0, 1.0]` bounded scan box + red laser line.
+    pub fn set_scan_region(&mut self, region: Option<ScanRegion>) {
+        self.config.scan_region = region;
+    }
+
     /// Process a single live camera video frame through the full Stage 2 -> 3 -> 4 -> 5 cascade.
     pub fn process_video_frame(
         &mut self,
@@ -118,32 +139,100 @@ impl BroEngine {
         let tel = telemetry.copied().unwrap_or_default();
         self.fusion.prune_stale(tel.timestamp_ms);
 
-        // Stage 2A: 360° Structure Tensor localization
-        let obbs = locate_barcodes(image, &self.config.locator, &mut self.locator_scratch);
+        // Optional zero-copy crop to the bounded viewfinder scan box + red laser line
+        let (crop_x0, crop_y0, work_view, laser_obb) = if let Some(reg) = self.config.scan_region {
+            if reg.width > 0.05 && reg.height > 0.05 && image.width >= 64 && image.height >= 64 {
+                let x0 = (reg.x.clamp(0.0, 0.94) * image.width as f32).round() as u32;
+                let y0 = (reg.y.clamp(0.0, 0.94) * image.height as f32).round() as u32;
+                let cw = ((reg.width.clamp(0.05, 1.0) * image.width as f32).round() as u32)
+                    .min(image.width.saturating_sub(x0))
+                    .max(32)
+                    .min(image.width);
+                let ch = ((reg.height.clamp(0.05, 1.0) * image.height as f32).round() as u32)
+                    .min(image.height.saturating_sub(y0))
+                    .max(32)
+                    .min(image.height);
+                let offset = y0 as usize * image.luma_stride + x0 as usize;
+                let needed = (ch as usize - 1) * image.luma_stride + cw as usize;
+                if offset + needed <= image.luma.len() {
+                    let sub = ImageView::from_luma_strided(
+                        &image.luma[offset..],
+                        cw,
+                        ch,
+                        image.luma_stride,
+                    );
+                    let horizontal = reg.laser_angle_rad.cos().abs() >= reg.laser_angle_rad.sin().abs();
+                    let (obb_w, obb_h) = if horizontal {
+                        (cw as f32 * 0.96, (ch as f32 * 0.56).max(20.0))
+                    } else {
+                        (ch as f32 * 0.96, (cw as f32 * 0.56).max(20.0))
+                    };
+                    let guide = Obb {
+                        cx: cw as f32 * 0.5,
+                        cy: ch as f32 * 0.5,
+                        width: obb_w,
+                        height: obb_h,
+                        angle: reg.laser_angle_rad,
+                        coherence: 0.75,
+                        gradient_energy: 1.0,
+                    };
+                    (x0, y0, sub, Some(guide))
+                } else {
+                    (0, 0, *image, None)
+                }
+            } else {
+                (0, 0, *image, None)
+            }
+        } else {
+            (0, 0, *image, None)
+        };
+
+        // Stage 2A: 360° Structure Tensor localization strictly inside the active scan region
+        let mut local_obbs =
+            locate_barcodes(&work_view, &self.config.locator, &mut self.locator_scratch);
+
+        // When bounded laser-line mode is active, include the direct red-line OBB so barcodes lined up
+        // with the red line decode instantaneously even under blur or low contrast!
+        if let Some(guide) = laser_obb {
+            local_obbs.truncate(2);
+            local_obbs.push(guide);
+        }
+
+        let offset_x = crop_x0 as f32;
+        let offset_y = crop_y0 as f32;
+        let full_obbs: Vec<Obb> = local_obbs
+            .iter()
+            .map(|o| Obb {
+                cx: o.cx + offset_x,
+                cy: o.cy + offset_y,
+                ..*o
+            })
+            .collect();
 
         let mut results = Vec::new();
         let mut primary_obs = FrameObservations {
             img_width: image.width,
             img_height: image.height,
-            primary_obb: obbs.first().copied(),
+            primary_obb: full_obbs.first().copied(),
             ..FrameObservations::default()
         };
         let mut xray = if self.config.enable_xray {
             Some(XRayDiagnostics {
-                obbs: obbs.clone(),
+                obbs: full_obbs.clone(),
                 ..XRayDiagnostics::default()
             })
         } else {
             None
         };
 
-        for (obb_idx, obb) in obbs.iter().enumerate() {
+        for (obb_idx, obb) in local_obbs.iter().enumerate() {
+            let full_obb = full_obbs[obb_idx];
             let (track_id, undecoded_ms, motion_px) =
-                self.fusion.associate_obb(*obb, tel.timestamp_ms);
+                self.fusion.associate_obb(full_obb, tel.timestamp_ms);
 
             // Stage 3: Extract robust glare-masked, aligned 1D reflectance signal (Luma fast path)
             let Some(extracted) =
-                extract_signal(image, obb, ColorChannel::Luma, &self.config.signal)
+                extract_signal(&work_view, obb, ColorChannel::Luma, &self.config.signal)
             else {
                 continue;
             };
@@ -167,8 +256,8 @@ impl BroEngine {
             )
             .map(|o| (o, extracted.clone()));
 
-            if decoded_hit.is_none() && self.config.enable_chroma_fallback && image.rgb.is_some() {
-                decoded_hit = self.try_chroma_channels(image, obb, self.config.realtime_depth);
+            if decoded_hit.is_none() && self.config.enable_chroma_fallback && work_view.rgb.is_some() {
+                decoded_hit = self.try_chroma_channels(&work_view, obb, self.config.realtime_depth);
             }
 
             // Stage 5: Consensus verification OR temporal multi-frame super-resolution / stitching
@@ -241,8 +330,8 @@ impl BroEngine {
                         symbology: ver.outcome.decode.symbology,
                         tier: ver.outcome.tier,
                         confidence: ver.outcome.decode.confidence,
-                        polygon: obb.corners(),
-                        orientation_rad: obb.angle,
+                        polygon: full_obb.corners(),
+                        orientation_rad: full_obb.angle,
                         channel: used_sig.channel,
                         polarity: ver.outcome.polarity,
                         gs1_elements: ver.outcome.decode.gs1_elements,
@@ -250,6 +339,10 @@ impl BroEngine {
                         decode_latency_us: latency_us,
                         frames_fused: ver.frames_fused,
                     });
+                }
+                // In bounded scan-region mode, stop once the lined-up barcode is verified
+                if self.config.scan_region.is_some() {
+                    break;
                 }
             } else if obb_idx == 0 {
                 if let Some(xr) = &mut xray {
@@ -270,7 +363,7 @@ impl BroEngine {
 
         FrameOutput {
             results,
-            candidate_obbs: obbs,
+            candidate_obbs: full_obbs,
             camera_directive,
             xray,
         }

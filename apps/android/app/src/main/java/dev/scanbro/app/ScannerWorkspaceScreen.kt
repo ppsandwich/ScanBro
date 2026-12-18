@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -19,10 +20,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -32,12 +36,76 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlin.math.PI
 
 private val AccentLime = Color(0xFFC7F540)
 private val AccentAmber = Color(0xFFFFB74D)
+private val LaserRed = Color(0xFFFF2D2D)
 private val SurfaceDark = Color(0xFF0E0E10)
 private val ToolbarDark = Color(0xFF1A1A1E)
 private val EditorDark = Color(0xFF111114)
+
+// Normalized viewfinder bounds for the centered barcode alignment box & red laser guide
+internal const val SCAN_BOX_LEFT = 0.07f
+internal const val SCAN_BOX_RIGHT = 0.93f
+internal const val SCAN_BOX_TOP = 0.33f
+internal const val SCAN_BOX_BOTTOM = 0.67f
+
+/** Maps a pixel coordinate inside the viewfinder back to raw normalized sensor `(u, v)`. */
+fun mapViewPointToSensor(
+    viewX: Float,
+    viewY: Float,
+    viewW: Float,
+    viewH: Float,
+    geom: CameraGeometry
+): Pair<Float, Float> {
+    val relRot = geom.relativeRotationDegrees
+    val rotated = relRot % 180 != 0
+    val dispW = (if (rotated) geom.bufferHeight else geom.bufferWidth).toFloat().coerceAtLeast(1f)
+    val dispH = (if (rotated) geom.bufferWidth else geom.bufferHeight).toFloat().coerceAtLeast(1f)
+    val scale = maxOf(viewW / dispW, viewH / dispH)
+    val drawnW = dispW * scale
+    val drawnH = dispH * scale
+    val offsetX = (viewW - drawnW) * 0.5f
+    val offsetY = (viewH - drawnH) * 0.5f
+
+    val nx = ((viewX - offsetX) / drawnW).coerceIn(0f, 1f)
+    val ny = ((viewY - offsetY) / drawnH).coerceIn(0f, 1f)
+    val (u, v) = when (relRot) {
+        90 -> ny to (1f - nx)
+        180 -> (1f - nx) to (1f - ny)
+        270 -> (1f - ny) to nx
+        else -> nx to ny
+    }
+    return u.coerceIn(0f, 1f) to v.coerceIn(0f, 1f)
+}
+
+/** Computes the exact raw-sensor bounding box & laser-line angle matching the visible scan frame. */
+fun computeSensorScanRegion(
+    viewW: Float,
+    viewH: Float,
+    geom: CameraGeometry
+): SensorScanRegion {
+    val corners = listOf(
+        mapViewPointToSensor(SCAN_BOX_LEFT * viewW, SCAN_BOX_TOP * viewH, viewW, viewH, geom),
+        mapViewPointToSensor(SCAN_BOX_RIGHT * viewW, SCAN_BOX_TOP * viewH, viewW, viewH, geom),
+        mapViewPointToSensor(SCAN_BOX_RIGHT * viewW, SCAN_BOX_BOTTOM * viewH, viewW, viewH, geom),
+        mapViewPointToSensor(SCAN_BOX_LEFT * viewW, SCAN_BOX_BOTTOM * viewH, viewW, viewH, geom)
+    )
+    val uMin = corners.minOf { it.first }.coerceIn(0f, 0.94f)
+    val uMax = corners.maxOf { it.first }.coerceIn(uMin + 0.06f, 1f)
+    val vMin = corners.minOf { it.second }.coerceIn(0f, 0.94f)
+    val vMax = corners.maxOf { it.second }.coerceIn(vMin + 0.06f, 1f)
+    val laserAngleRad = if (geom.relativeRotationDegrees % 180 != 0) (PI / 2.0).toFloat() else 0f
+    return SensorScanRegion(
+        x = uMin,
+        y = vMin,
+        width = uMax - uMin,
+        height = vMax - vMin,
+        laserAngleRad = laserAngleRad
+    )
+}
 
 /**
  * Complete ScanBro Android Workspace (PRD Section 7 & 8):
@@ -57,7 +125,6 @@ fun ScannerWorkspaceScreen(
     isScanning: Boolean,
     xrayEnabled: Boolean,
     tapToPickMode: Boolean,
-    crosshairMode: Boolean,
     dedupPolicy: Int,
     snapshot: FrameSnapshot,
     cameraGeometry: CameraGeometry,
@@ -71,7 +138,7 @@ fun ScannerWorkspaceScreen(
     onCopyText: () -> String,
     onToggleXRay: () -> Unit,
     onTogglePickMode: () -> Unit,
-    onToggleCrosshair: () -> Unit,
+    onTapViewfinder: (Float, Float, Float, Float) -> Unit,
     onSelectDedupPolicy: (Int) -> Unit,
     onPickBarcode: (DecodedItem) -> Unit,
     onGalleryRescue: () -> Unit,
@@ -83,18 +150,49 @@ fun ScannerWorkspaceScreen(
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var copiedBanner by remember { mutableStateOf<String?>(null) }
     var showDrawerSheet by remember { mutableStateOf(false) }
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+
+    LaunchedEffect(focusTapOffset) {
+        if (focusTapOffset != null) {
+            delay(850L)
+            focusTapOffset = null
+        }
+    }
 
     val viewfinderBlock: @Composable (Modifier) -> Unit = { mod ->
-        Box(modifier = mod.background(Color.Black).clipToBounds()) {
+        Box(
+            modifier = mod
+                .background(Color.Black)
+                .clipToBounds()
+                .pointerInput(Unit) {
+                    detectTapGestures { tap ->
+                        focusTapOffset = tap
+                        onTapViewfinder(tap.x, tap.y, size.width.toFloat(), size.height.toFloat())
+                    }
+                }
+        ) {
             viewfinderContent()
 
-            // Live oriented AR polygon + optional crosshair overlay (1:1 matched to TextureView center-crop)
-            ArPolygonCanvas(
+            // Bounded scan box + red laser line + live locked AR polygon + tap-to-focus ring
+            ScanBoxAndArCanvas(
                 snapshot = snapshot,
                 cameraGeometry = cameraGeometry,
                 isScanning = isScanning,
-                crosshairMode = crosshairMode,
+                focusTapOffset = focusTapOffset,
                 modifier = Modifier.fillMaxSize().clipToBounds()
+            )
+
+            // Alignment guide caption just under the scan box
+            Text(
+                text = if (isScanning) "Scanning inside frame…" else "Line up barcode with red line · Tap to focus",
+                color = if (isScanning) AccentLime else Color.White.copy(alpha = 0.78f),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (xrayEnabled) 96.dp else 14.dp)
+                    .background(Color(0x88000000), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             )
 
             // Top utility chip strip (inset cleanly below Android status bar & cutout)
@@ -108,7 +206,6 @@ fun ScannerWorkspaceScreen(
             ) {
                 ModeChip("X-Ray", xrayEnabled, onToggleXRay)
                 ModeChip("Pick", tapToPickMode, onTogglePickMode)
-                ModeChip("Aim", crosshairMode, onToggleCrosshair)
                 ModeChip("Photo", false, onGalleryRescue)
                 ModeChip("Lab", false) { showDrawerSheet = true }
             }
@@ -446,11 +543,11 @@ private fun ModeChip(label: String, active: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ArPolygonCanvas(
+private fun ScanBoxAndArCanvas(
     snapshot: FrameSnapshot,
     cameraGeometry: CameraGeometry,
     isScanning: Boolean,
-    crosshairMode: Boolean,
+    focusTapOffset: Offset?,
     modifier: Modifier
 ) {
     Canvas(modifier = modifier) {
@@ -458,75 +555,132 @@ private fun ArPolygonCanvas(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
-        // Match the exact sensor-rotation + center-crop transform applied to TextureView
-        val relRot = cameraGeometry.relativeRotationDegrees
-        val rotated = relRot % 180 != 0
-        val dispW = (if (rotated) cameraGeometry.bufferHeight else cameraGeometry.bufferWidth)
-            .toFloat().coerceAtLeast(1f)
-        val dispH = (if (rotated) cameraGeometry.bufferWidth else cameraGeometry.bufferHeight)
-            .toFloat().coerceAtLeast(1f)
-        val scale = maxOf(w / dispW, h / dispH)
-        val drawnW = dispW * scale
-        val drawnH = dispH * scale
-        val offsetX = (w - drawnW) * 0.5f
-        val offsetY = (h - drawnH) * 0.5f
+        // 1. Bounded scan window + dimmed outer scrim
+        val boxL = SCAN_BOX_LEFT * w
+        val boxR = SCAN_BOX_RIGHT * w
+        val boxT = SCAN_BOX_TOP * h
+        val boxB = SCAN_BOX_BOTTOM * h
+        val boxW = boxR - boxL
+        val boxH = boxB - boxT
+        val scrim = Color(0x8A000000)
 
-        fun mapSensorPoint(pt: NormPoint): Offset {
-            val (nx, ny) = when (relRot) {
-                90 -> (1f - pt.y) to pt.x
-                180 -> (1f - pt.x) to (1f - pt.y)
-                270 -> pt.y to (1f - pt.x)
-                else -> pt.x to pt.y
-            }
-            return Offset(offsetX + nx * drawnW, offsetY + ny * drawnH)
+        drawRect(scrim, topLeft = Offset(0f, 0f), size = Size(w, boxT))
+        drawRect(scrim, topLeft = Offset(0f, boxB), size = Size(w, h - boxB))
+        drawRect(scrim, topLeft = Offset(0f, boxT), size = Size(boxL, boxH))
+        drawRect(scrim, topLeft = Offset(boxR, boxT), size = Size(w - boxR, boxH))
+
+        // Subtle frame outline + crisp corner brackets
+        val hasLock = snapshot.results.isNotEmpty()
+        val frameColor = when {
+            hasLock -> AccentLime
+            isScanning -> AccentLime
+            else -> Color.White.copy(alpha = 0.88f)
         }
+        drawRect(
+            color = frameColor.copy(alpha = 0.25f),
+            topLeft = Offset(boxL, boxT),
+            size = Size(boxW, boxH),
+            style = Stroke(width = 2f)
+        )
 
-        fun buildPolyPath(pts: List<NormPoint>): Path {
-            val p0 = mapSensorPoint(pts[0])
-            return Path().apply {
-                moveTo(p0.x, p0.y)
-                for (i in 1 until pts.size) {
-                    val pi = mapSensorPoint(pts[i])
-                    lineTo(pi.x, pi.y)
+        val cornerLen = (minOf(boxW, boxH) * 0.16f).coerceIn(24f, 52f)
+        val bracketStroke = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val cornersPath = Path().apply {
+            // Top-left
+            moveTo(boxL, boxT + cornerLen)
+            lineTo(boxL, boxT)
+            lineTo(boxL + cornerLen, boxT)
+            // Top-right
+            moveTo(boxR - cornerLen, boxT)
+            lineTo(boxR, boxT)
+            lineTo(boxR, boxT + cornerLen)
+            // Bottom-right
+            moveTo(boxR, boxB - cornerLen)
+            lineTo(boxR, boxB)
+            lineTo(boxR - cornerLen, boxB)
+            // Bottom-left
+            moveTo(boxL + cornerLen, boxB)
+            lineTo(boxL, boxB)
+            lineTo(boxL, boxB - cornerLen)
+        }
+        drawPath(cornersPath, color = frameColor, style = bracketStroke)
+
+        // 2. Horizontal glowing red laser alignment line straight across center of scan box
+        val midY = (boxT + boxB) * 0.5f
+        val lineInset = 18f
+        drawLine(
+            color = LaserRed.copy(alpha = if (isScanning) 0.45f else 0.28f),
+            start = Offset(boxL + lineInset, midY),
+            end = Offset(boxR - lineInset, midY),
+            strokeWidth = if (isScanning) 11f else 8f,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = LaserRed,
+            start = Offset(boxL + lineInset, midY),
+            end = Offset(boxR - lineInset, midY),
+            strokeWidth = if (isScanning) 3.5f else 2.5f,
+            cap = StrokeCap.Round
+        )
+
+        // 3. Verified locked barcode polygon (mapped 1:1 from raw sensor to TextureView center-crop)
+        if (snapshot.results.isNotEmpty()) {
+            val relRot = cameraGeometry.relativeRotationDegrees
+            val rotated = relRot % 180 != 0
+            val dispW = (if (rotated) cameraGeometry.bufferHeight else cameraGeometry.bufferWidth)
+                .toFloat().coerceAtLeast(1f)
+            val dispH = (if (rotated) cameraGeometry.bufferWidth else cameraGeometry.bufferHeight)
+                .toFloat().coerceAtLeast(1f)
+            val scale = maxOf(w / dispW, h / dispH)
+            val drawnW = dispW * scale
+            val drawnH = dispH * scale
+            val offsetX = (w - drawnW) * 0.5f
+            val offsetY = (h - drawnH) * 0.5f
+
+            fun mapSensorPoint(pt: NormPoint): Offset {
+                val (nx, ny) = when (relRot) {
+                    90 -> (1f - pt.y) to pt.x
+                    180 -> (1f - pt.x) to (1f - pt.y)
+                    270 -> pt.y to (1f - pt.x)
+                    else -> pt.x to pt.y
                 }
-                close()
+                return Offset(offsetX + nx * drawnW, offsetY + ny * drawnH)
             }
-        }
 
-        // Candidate localized OBBs (only shown while actively scanning)
-        if (isScanning) {
-            snapshot.obbs.take(3).forEach { obb ->
-                if (obb.corners.size == 4) {
-                    val path = buildPolyPath(obb.corners)
+            snapshot.results.forEach { res ->
+                if (res.polygon.size == 4) {
+                    val p0 = mapSensorPoint(res.polygon[0])
+                    val path = Path().apply {
+                        moveTo(p0.x, p0.y)
+                        for (i in 1 until 4) {
+                            val pi = mapSensorPoint(res.polygon[i])
+                            lineTo(pi.x, pi.y)
+                        }
+                        close()
+                    }
+                    drawPath(path, color = AccentLime.copy(alpha = 0.16f))
                     drawPath(
                         path,
-                        color = AccentAmber.copy(alpha = 0.40f),
-                        style = Stroke(width = 2.5f, join = StrokeJoin.Round)
+                        color = AccentLime,
+                        style = Stroke(width = 5f, join = StrokeJoin.Round)
                     )
                 }
             }
         }
 
-        // Verified locked barcode AR polygons (crisp electric lime with subtle fill)
-        snapshot.results.forEach { res ->
-            if (res.polygon.size == 4) {
-                val path = buildPolyPath(res.polygon)
-                drawPath(path, color = AccentLime.copy(alpha = 0.14f))
-                drawPath(
-                    path,
-                    color = AccentLime,
-                    style = Stroke(width = 5.5f, join = StrokeJoin.Round)
-                )
-            }
-        }
-
-        // Optional precision crosshair aiming reticle
-        if (crosshairMode) {
-            val cx = w * 0.5f
-            val cy = h * 0.5f
-            val r = 28f
-            drawLine(AccentLime, Offset(cx - r, cy), Offset(cx + r, cy), strokeWidth = 3f)
-            drawLine(AccentLime, Offset(cx, cy - r), Offset(cx, cy + r), strokeWidth = 3f)
+        // 4. Tap-to-focus indicator ring
+        focusTapOffset?.let { tap ->
+            drawCircle(
+                color = AccentLime.copy(alpha = 0.9f),
+                radius = 40f,
+                center = tap,
+                style = Stroke(width = 3f)
+            )
+            drawCircle(
+                color = AccentLime.copy(alpha = 0.2f),
+                radius = 40f,
+                center = tap
+            )
         }
     }
 }

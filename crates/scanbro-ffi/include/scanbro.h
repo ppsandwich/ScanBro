@@ -35,6 +35,14 @@ void scanbro_set_dedup_policy(ScanBroSession *session, uint8_t policy, uint64_t 
 void scanbro_set_paused(ScanBroSession *session, uint8_t paused);
 void scanbro_set_pick_mode(ScanBroSession *session, uint8_t tap_to_pick);
 void scanbro_set_crosshair_mode(ScanBroSession *session, uint8_t enabled);
+void scanbro_set_scan_region(
+    ScanBroSession *session,
+    float x,
+    float y,
+    float width,
+    float height,
+    float laser_angle_rad
+);
 
 ScanBroFrameReport scanbro_process_luma_frame(
     ScanBroSession *session,

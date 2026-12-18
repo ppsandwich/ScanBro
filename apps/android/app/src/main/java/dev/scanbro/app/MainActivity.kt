@@ -49,7 +49,6 @@ class MainActivity : ComponentActivity() {
     private val isScanningState = mutableStateOf(false)
     private val xrayEnabledState = mutableStateOf(false)
     private val tapToPickState = mutableStateOf(false)
-    private val crosshairState = mutableStateOf(false)
     private val dedupPolicyState = mutableIntStateOf(ScanBroNativeSession.DEDUP_PAUSE_AFTER_SCAN)
     private val snapshotState = mutableStateOf(FrameSnapshot())
     private val cameraGeometryState = mutableStateOf(CameraGeometry())
@@ -124,7 +123,6 @@ class MainActivity : ComponentActivity() {
                     isScanning = isScanningState.value,
                     xrayEnabled = xrayEnabledState.value,
                     tapToPickMode = tapToPickState.value,
-                    crosshairMode = crosshairState.value,
                     dedupPolicy = dedupPolicyState.intValue,
                     snapshot = snapshotState.value,
                     cameraGeometry = cameraGeometryState.value,
@@ -170,10 +168,11 @@ class MainActivity : ComponentActivity() {
                         tapToPickState.value = next
                         nativeSession.setPickMode(next)
                     },
-                    onToggleCrosshair = {
-                        val next = !crosshairState.value
-                        crosshairState.value = next
-                        nativeSession.setCrosshairMode(next)
+                    onTapViewfinder = { viewX, viewY, viewW, viewH ->
+                        val (u, v) = mapViewPointToSensor(
+                            viewX, viewY, viewW, viewH, cameraGeometryState.value
+                        )
+                        cameraController?.focusAtSensorPoint(u, v)
                     },
                     onSelectDedupPolicy = { pol ->
                         dedupPolicyState.intValue = pol
@@ -217,51 +216,17 @@ class MainActivity : ComponentActivity() {
                                     previewTextureView = this
                                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                            val tv = this@apply
-                                            val ctrl = Camera2Controller(
-                                                context = this@MainActivity,
-                                                nativeSession = nativeSession,
-                                                onGeometryChanged = { geom ->
-                                                    runOnUiThread {
-                                                        cameraGeometryState.value = geom
-                                                        configureTextureTransform(tv, geom)
-                                                    }
-                                                },
-                                                onFrameUpdate = { snap, newScans, bufText ->
-                                                    runOnUiThread {
-                                                        if (newScans > 0) {
-                                                            isScanningState.value = false
-                                                            cameraController?.isPaused = true
-                                                            snapshotState.value = snap
-                                                            triggerHaptic(45)
-                                                            scanTextState.value = bufText
-                                                            scanCountState.intValue = snap.count
-                                                            canUndoState.value = snap.canUndo
-                                                            canRedoState.value = snap.canRedo
-                                                            historyDb.saveActiveBuffer(nativeSession.copyText())
-                                                            snap.results.firstOrNull()?.let { item ->
-                                                                latestDecodedState.value = item
-                                                                historyDb.recordScan(item, System.currentTimeMillis())
-                                                                historyState.value = historyDb.searchHistory("")
-                                                            }
-                                                        } else if (isScanningState.value) {
-                                                            snapshotState.value = snap
-                                                        }
-                                                    }
-                                                }
-                                            )
-                                            cameraController = ctrl
-                                            ctrl.isPaused = !isScanningState.value
-                                            ctrl.start(st)
+                                            ensureCameraRunning(this@apply)
                                         }
 
                                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                            configureTextureTransform(this@apply, cameraGeometryState.value)
+                                            val geom = cameraGeometryState.value
+                                            configureTextureTransform(this@apply, geom)
+                                            syncScanRegionToCamera(this@apply, geom)
                                         }
 
                                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                            cameraController?.stop()
-                                            cameraController = null
+                                            cameraController?.pauseCamera()
                                             previewTextureView = null
                                             return true
                                         }
@@ -271,7 +236,9 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             update = { tv ->
-                                configureTextureTransform(tv, cameraGeometryState.value)
+                                val geom = cameraGeometryState.value
+                                configureTextureTransform(tv, geom)
+                                syncScanRegionToCamera(tv, geom)
                             },
                             modifier = Modifier.fillMaxSize()
                         )
@@ -283,9 +250,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startScanning() {
+        previewTextureView?.let { tv ->
+            syncScanRegionToCamera(tv, cameraGeometryState.value)
+        }
         snapshotState.value = FrameSnapshot()
         nativeSession.setPaused(false)
         cameraController?.isPaused = false
+        cameraController?.ensureFocusedOnScanBox()
         isScanningState.value = true
         triggerHaptic(18)
     }
@@ -384,6 +355,82 @@ class MainActivity : ComponentActivity() {
             Surface.ROTATION_180 -> matrix.postRotate(180f, cx, cy)
         }
         tv.setTransform(matrix)
+    }
+
+    private fun syncScanRegionToCamera(tv: TextureView, geom: CameraGeometry) {
+        val viewW = tv.width.toFloat()
+        val viewH = tv.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f || geom.bufferWidth <= 0 || geom.bufferHeight <= 0) return
+        val region = computeSensorScanRegion(viewW, viewH, geom)
+        cameraController?.updateScanRegion(region)
+            ?: nativeSession.setScanRegion(
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                region.laserAngleRad
+            )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hasCameraPermission.value = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasCameraPermission.value) {
+            previewTextureView?.let { tv ->
+                if (tv.isAvailable) {
+                    ensureCameraRunning(tv)
+                }
+            }
+        }
+    }
+
+    override fun onPause() {
+        stopScanning(clearOverlay = false)
+        cameraController?.pauseCamera()
+        super.onPause()
+    }
+
+    private fun ensureCameraRunning(tv: TextureView) {
+        val st = tv.surfaceTexture ?: return
+        val ctrl = cameraController ?: Camera2Controller(
+            context = this,
+            nativeSession = nativeSession,
+            onGeometryChanged = { geom ->
+                runOnUiThread {
+                    cameraGeometryState.value = geom
+                    previewTextureView?.let { activeTv ->
+                        configureTextureTransform(activeTv, geom)
+                        syncScanRegionToCamera(activeTv, geom)
+                    }
+                }
+            },
+            onFrameUpdate = { snap, newScans, bufText ->
+                runOnUiThread {
+                    if (newScans > 0) {
+                        isScanningState.value = false
+                        cameraController?.isPaused = true
+                        snapshotState.value = snap
+                        triggerHaptic(45)
+                        scanTextState.value = bufText
+                        scanCountState.intValue = snap.count
+                        canUndoState.value = snap.canUndo
+                        canRedoState.value = snap.canRedo
+                        historyDb.saveActiveBuffer(nativeSession.copyText())
+                        snap.results.firstOrNull()?.let { item ->
+                            latestDecodedState.value = item
+                            historyDb.recordScan(item, System.currentTimeMillis())
+                            historyState.value = historyDb.searchHistory("")
+                        }
+                    } else if (isScanningState.value) {
+                        snapshotState.value = snap
+                    }
+                }
+            }
+        ).also { cameraController = it }
+        ctrl.isPaused = !isScanningState.value
+        ctrl.start(st)
     }
 
     override fun onDestroy() {

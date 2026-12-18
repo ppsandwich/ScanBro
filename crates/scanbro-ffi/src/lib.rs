@@ -6,7 +6,7 @@ pub mod android_jni;
 
 use scanbro_core::{
     AppendOutcome, BroConfig, BroEngine, CameraTelemetry, DecodeResult, DecodeTier, DedupPolicy,
-    FrameOutput, ImageView, ScanBuffer, Symbology,
+    FrameOutput, ImageView, ScanBuffer, ScanRegion, Symbology,
 };
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -393,6 +393,36 @@ pub unsafe extern "C" fn scanbro_set_pick_mode(session: *mut ScanBroSession, tap
 pub unsafe extern "C" fn scanbro_set_crosshair_mode(session: *mut ScanBroSession, enabled: u8) {
     if !session.is_null() {
         (*session).crosshair_only = enabled != 0;
+    }
+}
+
+#[no_mangle]
+/// Restrict live video scanning to a normalized `[0.0, 1.0]` bounded scan box + red laser line.
+/// Pass `width <= 0` or `height <= 0` to revert to full-frame search.
+///
+/// # Safety
+/// `session` must be valid.
+pub unsafe extern "C" fn scanbro_set_scan_region(
+    session: *mut ScanBroSession,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    laser_angle_rad: f32,
+) {
+    if !session.is_null() {
+        let reg = if width > 0.05 && height > 0.05 {
+            Some(ScanRegion {
+                x,
+                y,
+                width,
+                height,
+                laser_angle_rad,
+            })
+        } else {
+            None
+        };
+        (*session).engine.set_scan_region(reg);
     }
 }
 

@@ -150,6 +150,8 @@ class ScanBroNativeSession : AutoCloseable {
     fun setPaused(paused: Boolean) = nativeSetPaused(nativeHandle, paused)
     fun setPickMode(tapToPick: Boolean) = nativeSetPickMode(nativeHandle, tapToPick)
     fun setCrosshairMode(enabled: Boolean) = nativeSetCrosshairMode(nativeHandle, enabled)
+    fun setScanRegion(x: Float, y: Float, width: Float, height: Float, laserAngleRad: Float) =
+        nativeSetScanRegion(nativeHandle, x, y, width, height, laserAngleRad)
     fun appendManual(payload: String, symbology: String, timestampMs: Long): Boolean =
         nativeAppendManual(nativeHandle, payload, symbology, timestampMs)
 
@@ -293,6 +295,14 @@ class ScanBroNativeSession : AutoCloseable {
     private external fun nativeSetPaused(handle: Long, paused: Boolean)
     private external fun nativeSetPickMode(handle: Long, tapToPick: Boolean)
     private external fun nativeSetCrosshairMode(handle: Long, enabled: Boolean)
+    private external fun nativeSetScanRegion(
+        handle: Long,
+        x: Float,
+        y: Float,
+        width: Float,
+        height: Float,
+        laserAngleRad: Float
+    )
     private external fun nativeAppendManual(
         handle: Long,
         payload: String,

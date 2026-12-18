@@ -17,6 +17,7 @@ final class CameraController: NSObject, ObservableObject {
     private let historyStore = ScanHistoryStore()
 
     private var activeDevice: AVCaptureDevice?
+    private var isSessionConfigured = false
     private var bracketToggle = false
     private var isPausedInternal = true
 
@@ -56,14 +57,23 @@ final class CameraController: NSObject, ObservableObject {
 
     func start() {
         videoQueue.async { [weak self] in
-            self?.configureSession()
-            self?.session.startRunning()
+            guard let self = self else { return }
+            if !self.isSessionConfigured {
+                self.configureSession()
+                self.isSessionConfigured = true
+            }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
         }
     }
 
     func stop() {
         videoQueue.async { [weak self] in
-            self?.session.stopRunning()
+            guard let self = self else { return }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
         }
     }
 
@@ -91,6 +101,32 @@ final class CameraController: NSObject, ObservableObject {
         if clearOverlay {
             snapshot = .empty
         }
+    }
+
+    func focusAt(sensorPoint pt: CGPoint) {
+        videoQueue.async { [weak self] in
+            guard let device = self?.activeDevice else { return }
+            try? device.lockForConfiguration()
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = pt
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = pt
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            } else if device.isFocusModeSupported(.autoFocus) {
+                device.focusMode = .autoFocus
+            }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            device.unlockForConfiguration()
+        }
+    }
+
+    func updateScanRegion(x: Float, y: Float, width: Float, height: Float, laserAngleRad: Float) {
+        bridge.setScanRegion(x: x, y: y, width: width, height: height, laserAngleRad: laserAngleRad)
     }
 
     private func resetCameraAdjustments() {
@@ -239,13 +275,27 @@ final class CameraController: NSObject, ObservableObject {
         activeDevice = device
 
         try? device.lockForConfiguration()
+        let center = CGPoint(x: 0.5, y: 0.5)
+        if device.isFocusPointOfInterestSupported {
+            device.focusPointOfInterest = center
+        }
+        if device.isExposurePointOfInterestSupported {
+            device.exposurePointOfInterest = center
+        }
         if device.isFocusModeSupported(.continuousAutoFocus) {
             device.focusMode = .continuousAutoFocus
+        }
+        if device.isExposureModeSupported(.continuousAutoExposure) {
+            device.exposureMode = .continuousAutoExposure
         }
         if device.isAutoFocusRangeRestrictionSupported {
             device.autoFocusRangeRestriction = .near
         }
+        device.isSubjectAreaChangeMonitoringEnabled = true
         device.unlockForConfiguration()
+
+        // Default portrait bounded scan region (overridden dynamically when viewfinder lays out)
+        bridge.setScanRegion(x: 0.33, y: 0.07, width: 0.34, height: 0.86, laserAngleRad: Float.pi / 2.0)
 
         let output = AVCaptureVideoDataOutput()
         output.videoSettings = [
@@ -289,9 +339,14 @@ final class CameraController: NSObject, ObservableObject {
             device.setExposureTargetBias(clamped, completionHandler: nil)
         }
 
-        // Anti-hunt throttled one-shot focus sweep
-        if report.trigger_focus_sweep != 0 && device.isFocusModeSupported(.autoFocus) {
-            device.focusMode = .autoFocus
+        // Refocus without permanently freezing continuousAutoFocus
+        if report.trigger_focus_sweep != 0 {
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
         }
 
         // Adaptive low-glare torch control

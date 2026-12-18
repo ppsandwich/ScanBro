@@ -105,6 +105,11 @@ public final class ScanBroSessionBridge {
         scanbro_set_crosshair_mode(h, enabled ? 1 : 0)
     }
 
+    public func setScanRegion(x: Float, y: Float, width: Float, height: Float, laserAngleRad: Float) {
+        guard let h = handle else { return }
+        scanbro_set_scan_region(h, x, y, width, height, laserAngleRad)
+    }
+
     /// Process a zero-copy native `CVPixelBuffer` luma (Y) plane directly in Rust `scanbro-core`.
     public func processPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,

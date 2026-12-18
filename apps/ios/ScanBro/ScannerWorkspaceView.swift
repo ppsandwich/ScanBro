@@ -10,10 +10,12 @@ private let accentAmber = Color(red: 1.0, green: 0.72, blue: 0.30)
 /// Undo / Redo, one-tap Copy, live AR polygons, Multi-Barcode Tap-to-Pick, Crosshair aim,
 /// X-Ray Scan Lab oscilloscope, PhotosPicker Gallery Rescue, and Offline History/GS1 Inspector.
 struct ScannerWorkspaceView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CameraController()
     @State private var copiedBanner: String?
     @State private var showInspectorSheet = false
     @State private var selectedPhoto: PhotosPickerItem?
+    @State private var focusTapPoint: CGPoint?
 
     var body: some View {
         GeometryReader { geo in
@@ -35,6 +37,17 @@ struct ScannerWorkspaceView: View {
         .background(Color.black.ignoresSafeArea())
         .onAppear { camera.start() }
         .onDisappear { camera.stop() }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .active:
+                camera.start()
+            case .background:
+                camera.stopScanning(clearOverlay: false)
+                camera.stop()
+            default:
+                break
+            }
+        }
         .onChange(of: selectedPhoto) { item in
             guard let item = item else { return }
             Task {
@@ -51,96 +64,139 @@ struct ScannerWorkspaceView: View {
     }
 
     private var viewfinderPane: some View {
-        ZStack {
-            CameraPreviewView(session: camera.session)
-                .ignoresSafeArea(edges: .top)
-
-            // Oriented AR polygon + optional crosshair overlay
-            ArPolygonOverlay(
-                snapshot: camera.snapshot,
-                isScanning: camera.isScanning,
-                crosshairMode: camera.crosshairMode
-            )
-                .allowsHitTesting(false)
-
-            // Top utility chip strip
-            VStack {
-                HStack(spacing: 6) {
-                    modeChip("X-Ray", active: camera.xrayEnabled) { camera.toggleXRay() }
-                    modeChip("Pick", active: camera.tapToPickMode) { camera.togglePickMode() }
-                    modeChip("Aim", active: camera.crosshairMode) { camera.toggleCrosshair() }
-
-                    PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                        Text("Photo")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.72))
-                            .foregroundColor(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    modeChip("Lab", active: false) { showInspectorSheet = true }
-                    Spacer()
-
-                    if let banner = copiedBanner {
-                        Text(banner)
-                            .font(.system(.caption, design: .monospaced).weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(accentLime)
-                            .foregroundColor(.black)
-                            .clipShape(Capsule())
-                    }
-                }
-                .padding(10)
-
-                Spacer()
-
-                // Smart non-nagging coaching cue
-                if let cue = camera.snapshot.coaching_cue {
-                    Text(cue)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .foregroundColor(accentAmber)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.78))
-                        .clipShape(Capsule())
-                }
-
-                Spacer()
-
-                // Multi-Barcode Tap-to-Pick floating pills
-                if camera.tapToPickMode && !camera.snapshot.results.isEmpty {
-                    VStack(spacing: 6) {
-                        ForEach(camera.snapshot.results.prefix(4)) { item in
-                            Button(action: { camera.pickBarcode(item) }) {
-                                HStack(spacing: 8) {
-                                    Text("+ \(item.payload)")
-                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
-                                        .foregroundColor(accentLime)
-                                    Text(item.symbology)
-                                        .font(.system(size: 11))
-                                        .foregroundColor(.gray)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color(white: 0.10).opacity(0.92))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
+        GeometryReader { geo in
+            ZStack {
+                CameraPreviewView(session: camera.session)
+                    .ignoresSafeArea(edges: .top)
+                    .contentShape(Rectangle())
+                    .onTapGesture { location in
+                        focusTapPoint = location
+                        let pt = mapIosViewPointToSensor(location: location, size: geo.size)
+                        camera.focusAt(sensorPoint: pt)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) {
+                            if focusTapPoint == location {
+                                focusTapPoint = nil
                             }
                         }
                     }
-                    .padding(.bottom, 8)
-                }
 
-                // Live X-Ray Scan Lab oscilloscope HUD
-                if camera.xrayEnabled, let xr = camera.snapshot.xray {
-                    XRayHudView(xray: xr)
-                        .padding(.horizontal, 8)
+                // Bounded scan box + red laser guide + locked AR polygon + tap-to-focus ring
+                ArPolygonOverlay(
+                    snapshot: camera.snapshot,
+                    isScanning: camera.isScanning,
+                    focusTapPoint: focusTapPoint,
+                    onGeometryReady: { x, y, w, h, angle in
+                        camera.updateScanRegion(x: x, y: y, width: w, height: h, laserAngleRad: angle)
+                    }
+                )
+                .allowsHitTesting(false)
+
+                // Top utility chip strip + bottom guide caption
+                VStack {
+                    HStack(spacing: 6) {
+                        modeChip("X-Ray", active: camera.xrayEnabled) { camera.toggleXRay() }
+                        modeChip("Pick", active: camera.tapToPickMode) { camera.togglePickMode() }
+
+                        PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                            Text("Photo")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.black.opacity(0.72))
+                                .foregroundColor(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+
+                        modeChip("Lab", active: false) { showInspectorSheet = true }
+                        Spacer()
+
+                        if let banner = copiedBanner {
+                            Text(banner)
+                                .font(.system(.caption, design: .monospaced).weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(accentLime)
+                                .foregroundColor(.black)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .padding(10)
+
+                    Spacer()
+
+                    // Smart non-nagging coaching cue
+                    if let cue = camera.snapshot.coaching_cue {
+                        Text(cue)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundColor(accentAmber)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.black.opacity(0.78))
+                            .clipShape(Capsule())
+                    }
+
+                    Spacer()
+
+                    // Multi-Barcode Tap-to-Pick floating pills
+                    if camera.tapToPickMode && !camera.snapshot.results.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(camera.snapshot.results.prefix(4)) { item in
+                                Button(action: { camera.pickBarcode(item) }) {
+                                    HStack(spacing: 8) {
+                                        Text("+ \(item.payload)")
+                                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                            .foregroundColor(accentLime)
+                                        Text(item.symbology)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.gray)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color(white: 0.10).opacity(0.92))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                            }
+                        }
                         .padding(.bottom, 8)
+                    }
+
+                    if !camera.xrayEnabled {
+                        Text(camera.isScanning ? "Scanning inside frame…" : "Line up barcode with red line · Tap to focus")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(camera.isScanning ? accentLime : Color.white.opacity(0.78))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .padding(.bottom, 10)
+                    }
+
+                    // Live X-Ray Scan Lab oscilloscope HUD
+                    if camera.xrayEnabled, let xr = camera.snapshot.xray {
+                        XRayHudView(xray: xr)
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
+                    }
                 }
             }
         }
+    }
+
+    private func mapIosViewPointToSensor(location: CGPoint, size: CGSize) -> CGPoint {
+        let w = max(size.width, 1)
+        let h = max(size.height, 1)
+        let isPortrait = h >= w
+        let dispW: CGFloat = isPortrait ? 1080 : 1920
+        let dispH: CGFloat = isPortrait ? 1920 : 1080
+        let scale = max(w / dispW, h / dispH)
+        let drawnW = dispW * scale
+        let drawnH = dispH * scale
+        let offsetX = (w - drawnW) * 0.5
+        let offsetY = (h - drawnH) * 0.5
+
+        let nx = ((location.x - offsetX) / drawnW).clamped(to: 0...1)
+        let ny = ((location.y - offsetY) / drawnH).clamped(to: 0...1)
+        return isPortrait ? CGPoint(x: ny, y: 1.0 - nx) : CGPoint(x: nx, y: ny)
     }
 
     private var bufferPane: some View {
@@ -294,69 +350,130 @@ struct ScannerWorkspaceView: View {
 private struct ArPolygonOverlay: View {
     let snapshot: FrameSnapshot
     let isScanning: Bool
-    let crosshairMode: Bool
+    let focusTapPoint: CGPoint?
+    let onGeometryReady: (Float, Float, Float, Float, Float) -> Void
+
+    private let boxLeft: CGFloat = 0.07
+    private let boxRight: CGFloat = 0.93
+    private let boxTop: CGFloat = 0.33
+    private let boxBottom: CGFloat = 0.67
 
     var body: some View {
-        Canvas { ctx, size in
-            let w = size.width
-            let h = size.height
-            guard w > 0, h > 0 else { return }
+        GeometryReader { geo in
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
+                guard w > 0, h > 0 else { return }
 
-            // AVCaptureVideoDataOutput delivers landscape 16:9 (1920x1080) sensor buffers while
-            // previewLayer uses .resizeAspectFill; match rotation + center-crop 1:1.
-            let isPortrait = h >= w
-            let dispW: CGFloat = isPortrait ? 1080 : 1920
-            let dispH: CGFloat = isPortrait ? 1920 : 1080
-            let scale = max(w / dispW, h / dispH)
-            let drawnW = dispW * scale
-            let drawnH = dispH * scale
-            let offsetX = (w - drawnW) * 0.5
-            let offsetY = (h - drawnH) * 0.5
+                // 1. Bounded scan window + dimmed scrim outside box
+                let bL = boxLeft * w
+                let bR = boxRight * w
+                let bT = boxTop * h
+                let bB = boxBottom * h
+                let bW = bR - bL
+                let bH = bB - bT
+                let scrim = Color.black.opacity(0.54)
+                ctx.fill(Path(CGRect(x: 0, y: 0, width: w, height: bT)), with: .color(scrim))
+                ctx.fill(Path(CGRect(x: 0, y: bB, width: w, height: h - bB)), with: .color(scrim))
+                ctx.fill(Path(CGRect(x: 0, y: bT, width: bL, height: bH)), with: .color(scrim))
+                ctx.fill(Path(CGRect(x: bR, y: bT, width: w - bR, height: bH)), with: .color(scrim))
 
-            func mapPoint(_ pt: [Float]) -> CGPoint {
-                let u = CGFloat(pt[0])
-                let v = CGFloat(pt[1])
-                let nx = isPortrait ? (1.0 - v) : u
-                let ny = isPortrait ? u : v
-                return CGPoint(x: offsetX + nx * drawnW, y: offsetY + ny * drawnH)
-            }
+                let frameColor = (isScanning || !snapshot.results.isEmpty) ? accentLime : Color.white.opacity(0.88)
+                ctx.stroke(Path(CGRect(x: bL, y: bT, width: bW, height: bH)), with: .color(frameColor.opacity(0.25)), lineWidth: 1.5)
 
-            if isScanning {
-                for obb in snapshot.obbs.prefix(3) where obb.corners.count == 4 {
-                    var path = Path()
-                    path.move(to: mapPoint(obb.corners[0]))
-                    for i in 1..<4 {
-                        path.addLine(to: mapPoint(obb.corners[i]))
+                let cLen = min(max(min(bW, bH) * 0.16, 16), 34)
+                var corners = Path()
+                corners.move(to: CGPoint(x: bL, y: bT + cLen)); corners.addLine(to: CGPoint(x: bL, y: bT)); corners.addLine(to: CGPoint(x: bL + cLen, y: bT))
+                corners.move(to: CGPoint(x: bR - cLen, y: bT)); corners.addLine(to: CGPoint(x: bR, y: bT)); corners.addLine(to: CGPoint(x: bR, y: bT + cLen))
+                corners.move(to: CGPoint(x: bR, y: bB - cLen)); corners.addLine(to: CGPoint(x: bR, y: bB)); corners.addLine(to: CGPoint(x: bR - cLen, y: bB))
+                corners.move(to: CGPoint(x: bL + cLen, y: bB)); corners.addLine(to: CGPoint(x: bL, y: bB)); corners.addLine(to: CGPoint(x: bL, y: bB - cLen))
+                ctx.stroke(corners, with: .color(frameColor), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+
+                // 2. Horizontal red laser alignment line
+                let midY = (bT + bB) * 0.5
+                var laser = Path()
+                laser.move(to: CGPoint(x: bL + 10, y: midY))
+                laser.addLine(to: CGPoint(x: bR - 10, y: midY))
+                ctx.stroke(laser, with: .color(Color.red.opacity(isScanning ? 0.45 : 0.28)), style: StrokeStyle(lineWidth: isScanning ? 7 : 5, lineCap: .round))
+                ctx.stroke(laser, with: .color(Color.red), style: StrokeStyle(lineWidth: isScanning ? 2.5 : 2.0, lineCap: .round))
+
+                // 3. Verified locked barcode polygon
+                if !snapshot.results.isEmpty {
+                    let isPortrait = h >= w
+                    let dispW: CGFloat = isPortrait ? 1080 : 1920
+                    let dispH: CGFloat = isPortrait ? 1920 : 1080
+                    let scale = max(w / dispW, h / dispH)
+                    let drawnW = dispW * scale
+                    let drawnH = dispH * scale
+                    let offsetX = (w - drawnW) * 0.5
+                    let offsetY = (h - drawnH) * 0.5
+
+                    func mapPoint(_ pt: [Float]) -> CGPoint {
+                        let u = CGFloat(pt[0])
+                        let v = CGFloat(pt[1])
+                        let nx = isPortrait ? (1.0 - v) : u
+                        let ny = isPortrait ? u : v
+                        return CGPoint(x: offsetX + nx * drawnW, y: offsetY + ny * drawnH)
                     }
-                    path.closeSubpath()
-                    ctx.stroke(path, with: .color(accentAmber.opacity(0.40)), lineWidth: 1.5)
+
+                    for res in snapshot.results where res.polygon.count == 4 {
+                        var path = Path()
+                        path.move(to: mapPoint(res.polygon[0]))
+                        for i in 1..<4 {
+                            path.addLine(to: mapPoint(res.polygon[i]))
+                        }
+                        path.closeSubpath()
+                        ctx.fill(path, with: .color(accentLime.opacity(0.16)))
+                        ctx.stroke(path, with: .color(accentLime), lineWidth: 3.5)
+                    }
+                }
+
+                // 4. Tap-to-focus indicator ring
+                if let tap = focusTapPoint {
+                    let ring = Path(ellipseIn: CGRect(x: tap.x - 24, y: tap.y - 24, width: 48, height: 48))
+                    ctx.fill(ring, with: .color(accentLime.opacity(0.20)))
+                    ctx.stroke(ring, with: .color(accentLime.opacity(0.90)), lineWidth: 2)
                 }
             }
-
-            for res in snapshot.results where res.polygon.count == 4 {
-                var path = Path()
-                path.move(to: mapPoint(res.polygon[0]))
-                for i in 1..<4 {
-                    path.addLine(to: mapPoint(res.polygon[i]))
-                }
-                path.closeSubpath()
-                ctx.fill(path, with: .color(accentLime.opacity(0.14)))
-                ctx.stroke(path, with: .color(accentLime), lineWidth: 3.5)
-            }
-
-            if crosshairMode {
-                let cx = w * 0.5
-                let cy = h * 0.5
-                let r: CGFloat = 18
-                var cross = Path()
-                cross.move(to: CGPoint(x: cx - r, y: cy))
-                cross.addLine(to: CGPoint(x: cx + r, y: cy))
-                cross.move(to: CGPoint(x: cx, y: cy - r))
-                cross.addLine(to: CGPoint(x: cx, y: cy + r))
-                ctx.stroke(cross, with: .color(accentLime), lineWidth: 2)
-            }
+            .clipped()
+            .onAppear { reportScanRegion(size: geo.size) }
+            .onChange(of: geo.size) { newSize in reportScanRegion(size: newSize) }
         }
-        .clipped()
+    }
+
+    private func reportScanRegion(size: CGSize) {
+        let w = size.width
+        let h = size.height
+        guard w > 0, h > 0 else { return }
+        let isPortrait = h >= w
+        let dispW: CGFloat = isPortrait ? 1080 : 1920
+        let dispH: CGFloat = isPortrait ? 1920 : 1080
+        let scale = max(w / dispW, h / dispH)
+        let drawnW = dispW * scale
+        let drawnH = dispH * scale
+        let offsetX = (w - drawnW) * 0.5
+        let offsetY = (h - drawnH) * 0.5
+
+        let nx0 = ((boxLeft * w - offsetX) / drawnW).clamped(to: 0...1)
+        let nx1 = ((boxRight * w - offsetX) / drawnW).clamped(to: 0...1)
+        let ny0 = ((boxTop * h - offsetY) / drawnH).clamped(to: 0...1)
+        let ny1 = ((boxBottom * h - offsetY) / drawnH).clamped(to: 0...1)
+
+        if isPortrait {
+            let u0 = Float(ny0)
+            let u1 = Float(ny1)
+            let v0 = Float(1.0 - nx1)
+            let v1 = Float(1.0 - nx0)
+            onGeometryReady(u0, v0, max(0.06, u1 - u0), max(0.06, v1 - v0), Float.pi / 2.0)
+        } else {
+            onGeometryReady(Float(nx0), Float(ny0), Float(max(0.06, nx1 - nx0)), Float(max(0.06, ny1 - ny0)), 0.0)
+        }
+    }
+}
+
+private extension Comparable {
+    func clamped(to range: ClosedRange<Self>) -> Self {
+        min(max(self, range.lowerBound), range.upperBound)
     }
 }
 

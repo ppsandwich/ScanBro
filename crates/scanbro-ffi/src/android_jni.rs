@@ -7,7 +7,7 @@ use crate::ScanBroSession;
 use jni::objects::{JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
-use scanbro_core::{CameraTelemetry, DedupPolicy};
+use scanbro_core::{CameraTelemetry, DedupPolicy, ScanRegion};
 
 unsafe fn session_mut<'a>(handle: jlong) -> Option<&'a mut ScanBroSession> {
     if handle == 0 {
@@ -227,6 +227,33 @@ pub extern "system" fn Java_dev_scanbro_app_ScanBroNativeSession_nativeSetCrossh
 ) {
     if let Some(session) = unsafe { session_mut(handle) } {
         session.crosshair_only = enabled != JNI_FALSE;
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_scanbro_app_ScanBroNativeSession_nativeSetScanRegion(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    x: jfloat,
+    y: jfloat,
+    width: jfloat,
+    height: jfloat,
+    laser_angle_rad: jfloat,
+) {
+    if let Some(session) = unsafe { session_mut(handle) } {
+        let reg = if width > 0.05 && height > 0.05 {
+            Some(ScanRegion {
+                x,
+                y,
+                width,
+                height,
+                laser_angle_rad,
+            })
+        } else {
+            None
+        };
+        session.engine.set_scan_region(reg);
     }
 }
 
