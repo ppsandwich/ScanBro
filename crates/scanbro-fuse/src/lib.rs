@@ -246,29 +246,43 @@ impl TemporalFusionEngine {
             weight,
         });
 
-        // 2. Collect partial EAN-13 halves for temporal half-code stitching across frames
+        // 2. Collect high-confidence partial EAN-13 halves for temporal half-code stitching across frames
         if opts.enable_ean_upc {
             let runs = extract_subpixel_runs(norm_waveform, 0.11);
             let new_halves = extract_ean13_halves(&runs);
             for h in new_halves {
-                if track.halves.len() >= 16 {
+                if h.confidence < 0.76 {
+                    continue;
+                }
+                if track.halves.len() >= 12 {
                     track.halves.remove(0);
                 }
                 track.halves.push(h);
             }
             if track.halves.len() >= 2 {
                 if let Some(stitched) = stitch_ean13_halves(&track.halves, opts.upca_as_12_digits) {
-                    let frames = (track.waveforms.len() as u8).max(2);
-                    track.decoded = true;
-                    return Some(VerifiedTrackDecode {
-                        track_id,
-                        outcome: Stage4Outcome {
-                            decode: stitched,
-                            tier: DecodeTier::TemporalFused,
-                            polarity,
-                        },
-                        frames_fused: frames,
-                    });
+                    if stitched.confidence >= 0.78 {
+                        let votes = record_vote(
+                            &mut track.votes,
+                            stitched.symbology,
+                            &stitched.payload,
+                            now_ms,
+                            self.config.consensus_window_ms,
+                        );
+                        if votes >= 2 || stitched.confidence >= 0.88 {
+                            let frames = (track.waveforms.len() as u8).max(2);
+                            track.decoded = true;
+                            return Some(VerifiedTrackDecode {
+                                track_id,
+                                outcome: Stage4Outcome {
+                                    decode: stitched,
+                                    tier: DecodeTier::TemporalFused,
+                                    polarity,
+                                },
+                                frames_fused: frames,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -281,10 +295,21 @@ impl TemporalFusionEngine {
                 decode_waveform(&fused_sig, polarity, opts, CascadeDepth::RealtimeResilient)
             {
                 hit.tier = DecodeTier::TemporalFused;
-                // Weak symbologies still verify through consensus counter!
-                let is_weak = !hit.decode.symbology.has_mandatory_checksum()
-                    && !(hit.decode.symbology == Symbology::Code39 && opts.code39_require_mod43);
-                if !is_weak || frames >= self.config.weak_symbology_min_frames {
+                let sym = hit.decode.symbology;
+                let is_strong = matches!(
+                    sym,
+                    Symbology::Ean13 | Symbology::UpcA | Symbology::Code128 | Symbology::Code93
+                ) || (sym == Symbology::Code39 && opts.code39_require_mod43);
+                let votes = record_vote(
+                    &mut track.votes,
+                    sym,
+                    &hit.decode.payload,
+                    now_ms,
+                    self.config.consensus_window_ms,
+                );
+                if (is_strong && hit.decode.confidence >= 0.88)
+                    || votes >= self.config.weak_symbology_min_frames.max(2)
+                {
                     track.decoded = true;
                     return Some(VerifiedTrackDecode {
                         track_id,
@@ -305,7 +330,7 @@ impl TemporalFusionEngine {
                 if let Some(acc) = &track.llr_grid {
                     if acc.frames_accumulated >= 2 {
                         if let Some((digits, _score, margin)) = solve_ean13_viterbi(acc) {
-                            if margin >= 0.25 && acc.guard_corr >= 0.55 {
+                            if margin >= 0.30 && acc.guard_corr >= 0.60 {
                                 let ean_str: String =
                                     digits.iter().map(|&d| (b'0' + d) as char).collect();
                                 let (symbology, payload) =
@@ -325,17 +350,25 @@ impl TemporalFusionEngine {
                                     end_pos: acc.end_pos,
                                     module_width_samples: acc.mod_w,
                                 };
-                                let _ = now_ms;
-                                track.decoded = true;
-                                return Some(VerifiedTrackDecode {
-                                    track_id,
-                                    outcome: Stage4Outcome {
-                                        decode: raw,
-                                        tier: DecodeTier::TemporalFused,
-                                        polarity,
-                                    },
-                                    frames_fused: frames,
-                                });
+                                let votes = record_vote(
+                                    &mut track.votes,
+                                    raw.symbology,
+                                    &raw.payload,
+                                    now_ms,
+                                    self.config.consensus_window_ms,
+                                );
+                                if votes >= 2 || (frames >= 3 && margin >= 0.45) {
+                                    track.decoded = true;
+                                    return Some(VerifiedTrackDecode {
+                                        track_id,
+                                        outcome: Stage4Outcome {
+                                            decode: raw,
+                                            tier: DecodeTier::TemporalFused,
+                                            polarity,
+                                        },
+                                        frames_fused: frames,
+                                    });
+                                }
                             }
                         }
                     }
@@ -353,15 +386,45 @@ impl TemporalFusionEngine {
         if !has_checksum {
             return self.config.weak_symbology_min_frames.max(2);
         }
-        // Checked symbology: Tier 1 high-confidence emits on frame 1;
-        // lower-confidence Tier 2 soft recovery requires 2 agreeing frames in video stream!
-        if outcome.tier == DecodeTier::Tier1E2e && outcome.decode.confidence >= 0.65 {
-            1
-        } else if outcome.decode.confidence >= 0.82 {
+        // Short 1-check-digit symbologies (EAN-8, UPC-E) always require 2 agreeing video frames
+        // to eliminate random single-frame collisions on curved/cluttered labels.
+        if matches!(sym, Symbology::Ean8 | Symbology::UpcE) {
+            return self.config.tier2_low_conf_min_frames.max(2);
+        }
+        // Strong checked symbologies (EAN-13, UPC-A, Code 128, Code 93):
+        // emit instantaneously on frame 1 only for crystal-clear Tier 1 E2E decodes;
+        // curved, glare-affected, or Tier 2 recovered decodes require 2 agreeing frames (~33 ms).
+        if outcome.tier == DecodeTier::Tier1E2e && outcome.decode.confidence >= 0.88 {
             1
         } else {
             self.config.tier2_low_conf_min_frames.max(2)
         }
+    }
+}
+
+fn record_vote(
+    votes: &mut Vec<VoteEntry>,
+    symbology: Symbology,
+    payload: &str,
+    now_ms: u64,
+    window_ms: u64,
+) -> u8 {
+    votes.retain(|v| now_ms.saturating_sub(v.last_ms) <= window_ms);
+    if let Some(entry) = votes
+        .iter_mut()
+        .find(|v| v.symbology == symbology && v.payload == payload)
+    {
+        entry.count = entry.count.saturating_add(1);
+        entry.last_ms = now_ms;
+        entry.count
+    } else {
+        votes.push(VoteEntry {
+            symbology,
+            payload: payload.to_string(),
+            count: 1,
+            last_ms: now_ms,
+        });
+        1
     }
 }
 

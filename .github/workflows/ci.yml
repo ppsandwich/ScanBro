@@ -43,16 +43,12 @@ jobs:
           yes | "$SDKMGR" --licenses >/dev/null || true
           "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           cargo install cargo-ndk --locked
-      - name: Build Android Debug & Release APKs
-        run: |
-          bash scripts/build_android.sh debug
-          bash scripts/build_android.sh release
+      - name: Build Signed Release Android APK
+        run: bash scripts/build_android.sh release
       - uses: actions/upload-artifact@v4
         with:
-          name: scanbro-android-apks
-          path: |
-            apps/android/app/build/outputs/apk/debug/app-debug.apk
-            apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          name: scanbro-android-apk
+          path: dist/ScanBro.apk
 
   ios-ipa:
     runs-on: macos-15

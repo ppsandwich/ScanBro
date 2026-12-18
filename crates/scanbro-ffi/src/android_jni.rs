@@ -198,7 +198,11 @@ pub extern "system" fn Java_dev_scanbro_app_ScanBroNativeSession_nativeSetPaused
     paused: jboolean,
 ) {
     if let Some(session) = unsafe { session_mut(handle) } {
-        session.buffer.set_paused(paused != JNI_FALSE);
+        let is_paused = paused != JNI_FALSE;
+        if !is_paused {
+            session.engine.reset();
+        }
+        session.buffer.set_paused(is_paused);
     }
 }
 

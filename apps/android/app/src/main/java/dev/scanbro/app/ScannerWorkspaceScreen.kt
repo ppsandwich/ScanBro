@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,9 +17,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -51,18 +54,19 @@ fun ScannerWorkspaceScreen(
     scanCount: Int,
     canUndo: Boolean,
     canRedo: Boolean,
-    paused: Boolean,
+    isScanning: Boolean,
     xrayEnabled: Boolean,
     tapToPickMode: Boolean,
     crosshairMode: Boolean,
     dedupPolicy: Int,
     snapshot: FrameSnapshot,
+    cameraGeometry: CameraGeometry,
     latestDecoded: DecodedItem?,
     historyRecords: List<HistoryRecord>,
     onManualEdit: (String) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
-    onTogglePause: () -> Unit,
+    onToggleScan: () -> Unit,
     onClear: () -> Unit,
     onCopyText: () -> String,
     onToggleXRay: () -> Unit,
@@ -81,21 +85,25 @@ fun ScannerWorkspaceScreen(
     var showDrawerSheet by remember { mutableStateOf(false) }
 
     val viewfinderBlock: @Composable (Modifier) -> Unit = { mod ->
-        Box(modifier = mod.background(Color.Black)) {
+        Box(modifier = mod.background(Color.Black).clipToBounds()) {
             viewfinderContent()
 
-            // Live oriented AR polygon + optional crosshair overlay
+            // Live oriented AR polygon + optional crosshair overlay (1:1 matched to TextureView center-crop)
             ArPolygonCanvas(
                 snapshot = snapshot,
+                cameraGeometry = cameraGeometry,
+                isScanning = isScanning,
                 crosshairMode = crosshairMode,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize().clipToBounds()
             )
 
-            // Top utility chip strip (X-Ray, Tap-to-Pick, Crosshair, Photo Rescue, Inspector)
+            // Top utility chip strip (inset cleanly below Android status bar & cutout)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
                     .padding(10.dp)
             ) {
                 ModeChip("X-Ray", xrayEnabled, onToggleXRay)
@@ -112,6 +120,7 @@ fun ScannerWorkspaceScreen(
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
+                        .statusBarsPadding()
                         .padding(10.dp)
                 ) {
                     Text(
@@ -197,21 +206,73 @@ fun ScannerWorkspaceScreen(
     }
 
     val bufferBlock: @Composable (Modifier) -> Unit = { mod ->
-        Column(modifier = mod.background(EditorDark)) {
-            // Primary one-handed toolbar: Undo, Redo, Count, Pause, Clear, Copy
+        Column(
+            modifier = mod
+                .background(EditorDark)
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
+            // Large primary trigger button in the thumb zone: press to scan until one barcode is identified
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ToolbarDark)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Button(
+                    onClick = onToggleScan,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isScanning) Color(0xFF2B2412) else AccentLime,
+                        contentColor = if (isScanning) AccentAmber else Color.Black
+                    ),
+                    border = if (isScanning) BorderStroke(2.dp, AccentAmber) else null,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp)
+                        .semantics {
+                            contentDescription = if (isScanning) "Stop scanning" else "Start scanning barcode"
+                        }
+                ) {
+                    if (isScanning) {
+                        CircularProgressIndicator(
+                            color = AccentAmber,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "SCANNING…  TAP TO STOP",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                    } else {
+                        Text(
+                            text = "SCAN BARCODE",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 17.sp,
+                            letterSpacing = 1.sp
+                        )
+                    }
+                }
+            }
+
+            // Secondary one-handed toolbar: Undo, Redo, Count, Clear, Copy
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(ToolbarDark)
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .padding(start = 8.dp, end = 12.dp, bottom = 8.dp)
             ) {
                 TextButton(
                     onClick = onUndo,
                     enabled = canUndo,
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
                         .semantics { contentDescription = "Undo last scan" }
                 ) {
                     Text(
@@ -224,7 +285,7 @@ fun ScannerWorkspaceScreen(
                     onClick = onRedo,
                     enabled = canRedo,
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
                         .semantics { contentDescription = "Redo scan" }
                 ) {
                     Text(
@@ -245,31 +306,23 @@ fun ScannerWorkspaceScreen(
                     )
                 }
                 TextButton(
-                    onClick = onTogglePause,
-                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Text(if (paused) "Play" else "Pause", color = Color.White, fontSize = 12.sp)
-                }
-                TextButton(
                     onClick = onClear,
-                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
                 ) {
                     Text("Clear", color = Color(0xFFFF8A80), fontSize = 12.sp)
                 }
-                Button(
+                OutlinedButton(
                     onClick = {
                         val payload = onCopyText()
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("ScanBro Scans", payload))
                         copiedBanner = "Copied $scanCount scan${if (scanCount == 1) "" else "s"}"
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AccentLime,
-                        contentColor = Color.Black
-                    ),
+                    border = BorderStroke(1.5.dp, AccentLime),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentLime),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
+                        .defaultMinSize(minHeight = 44.dp)
                         .semantics { contentDescription = "Copy all scans to clipboard" }
                 ) {
                     Text("Copy", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
@@ -318,7 +371,7 @@ fun ScannerWorkspaceScreen(
                 onValueChange = onManualEdit,
                 placeholder = {
                     Text(
-                        "Point camera at any 1D barcode — one scan per line",
+                        "Tap SCAN BARCODE to scan — one scan per line",
                         color = Color(0xFF666670),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 14.sp
@@ -395,38 +448,75 @@ private fun ModeChip(label: String, active: Boolean, onClick: () -> Unit) {
 @Composable
 private fun ArPolygonCanvas(
     snapshot: FrameSnapshot,
+    cameraGeometry: CameraGeometry,
+    isScanning: Boolean,
     crosshairMode: Boolean,
     modifier: Modifier
 ) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
 
-        // Candidate localized OBBs (subtle amber outline)
-        snapshot.obbs.forEach { obb ->
-            if (obb.corners.size == 4) {
-                val path = Path().apply {
-                    moveTo(obb.corners[0].x * w, obb.corners[0].y * h)
-                    for (i in 1..3) {
-                        lineTo(obb.corners[i].x * w, obb.corners[i].y * h)
-                    }
-                    close()
+        // Match the exact sensor-rotation + center-crop transform applied to TextureView
+        val relRot = cameraGeometry.relativeRotationDegrees
+        val rotated = relRot % 180 != 0
+        val dispW = (if (rotated) cameraGeometry.bufferHeight else cameraGeometry.bufferWidth)
+            .toFloat().coerceAtLeast(1f)
+        val dispH = (if (rotated) cameraGeometry.bufferWidth else cameraGeometry.bufferHeight)
+            .toFloat().coerceAtLeast(1f)
+        val scale = maxOf(w / dispW, h / dispH)
+        val drawnW = dispW * scale
+        val drawnH = dispH * scale
+        val offsetX = (w - drawnW) * 0.5f
+        val offsetY = (h - drawnH) * 0.5f
+
+        fun mapSensorPoint(pt: NormPoint): Offset {
+            val (nx, ny) = when (relRot) {
+                90 -> (1f - pt.y) to pt.x
+                180 -> (1f - pt.x) to (1f - pt.y)
+                270 -> pt.y to (1f - pt.x)
+                else -> pt.x to pt.y
+            }
+            return Offset(offsetX + nx * drawnW, offsetY + ny * drawnH)
+        }
+
+        fun buildPolyPath(pts: List<NormPoint>): Path {
+            val p0 = mapSensorPoint(pts[0])
+            return Path().apply {
+                moveTo(p0.x, p0.y)
+                for (i in 1 until pts.size) {
+                    val pi = mapSensorPoint(pts[i])
+                    lineTo(pi.x, pi.y)
                 }
-                drawPath(path, color = AccentAmber.copy(alpha = 0.65f), style = Stroke(width = 3f))
+                close()
             }
         }
 
-        // Verified locked barcode AR polygons (vibrant electric lime)
+        // Candidate localized OBBs (only shown while actively scanning)
+        if (isScanning) {
+            snapshot.obbs.take(3).forEach { obb ->
+                if (obb.corners.size == 4) {
+                    val path = buildPolyPath(obb.corners)
+                    drawPath(
+                        path,
+                        color = AccentAmber.copy(alpha = 0.40f),
+                        style = Stroke(width = 2.5f, join = StrokeJoin.Round)
+                    )
+                }
+            }
+        }
+
+        // Verified locked barcode AR polygons (crisp electric lime with subtle fill)
         snapshot.results.forEach { res ->
             if (res.polygon.size == 4) {
-                val path = Path().apply {
-                    moveTo(res.polygon[0].x * w, res.polygon[0].y * h)
-                    for (i in 1..3) {
-                        lineTo(res.polygon[i].x * w, res.polygon[i].y * h)
-                    }
-                    close()
-                }
-                drawPath(path, color = AccentLime, style = Stroke(width = 6f))
+                val path = buildPolyPath(res.polygon)
+                drawPath(path, color = AccentLime.copy(alpha = 0.14f))
+                drawPath(
+                    path,
+                    color = AccentLime,
+                    style = Stroke(width = 5.5f, join = StrokeJoin.Round)
+                )
             }
         }
 

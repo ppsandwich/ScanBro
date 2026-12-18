@@ -147,7 +147,7 @@ impl ScanBroSession {
         if auto_append {
             for r in &results {
                 self.buffer
-                    .append_scan(r.payload.clone(), r.symbology, r.tier, timestamp_ms);
+                    .append_explicit(r.payload.clone(), r.symbology, r.tier, timestamp_ms);
             }
         }
         serialize_results_array(&results, width, height)
@@ -156,7 +156,7 @@ impl ScanBroSession {
     pub fn append_manual(&mut self, payload: String, symbology_name: &str, timestamp_ms: u64) -> bool {
         let sym = parse_symbology_name(symbology_name).unwrap_or(Symbology::Code128);
         self.buffer
-            .append_scan(payload, sym, DecodeTier::Tier1E2e, timestamp_ms)
+            .append_explicit(payload, sym, DecodeTier::Tier1E2e, timestamp_ms)
             == AppendOutcome::Appended
     }
 }
@@ -370,7 +370,11 @@ pub unsafe extern "C" fn scanbro_set_dedup_policy(
 /// `session` must be valid.
 pub unsafe extern "C" fn scanbro_set_paused(session: *mut ScanBroSession, paused: u8) {
     if !session.is_null() {
-        (*session).buffer.set_paused(paused != 0);
+        let is_paused = paused != 0;
+        if !is_paused {
+            (*session).engine.reset();
+        }
+        (*session).buffer.set_paused(is_paused);
     }
 }
 

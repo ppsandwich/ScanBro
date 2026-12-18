@@ -56,7 +56,11 @@ struct ScannerWorkspaceView: View {
                 .ignoresSafeArea(edges: .top)
 
             // Oriented AR polygon + optional crosshair overlay
-            ArPolygonOverlay(snapshot: camera.snapshot, crosshairMode: camera.crosshairMode)
+            ArPolygonOverlay(
+                snapshot: camera.snapshot,
+                isScanning: camera.isScanning,
+                crosshairMode: camera.crosshairMode
+            )
                 .allowsHitTesting(false)
 
             // Top utility chip strip
@@ -141,7 +145,37 @@ struct ScannerWorkspaceView: View {
 
     private var bufferPane: some View {
         VStack(spacing: 0) {
-            // Primary one-handed toolbar
+            // Large primary scan trigger button in the thumb zone
+            Button(action: { camera.toggleScan() }) {
+                HStack(spacing: 10) {
+                    if camera.isScanning {
+                        ProgressView()
+                            .tint(accentAmber)
+                        Text("SCANNING…  TAP TO STOP")
+                            .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                            .foregroundColor(accentAmber)
+                    } else {
+                        Text("SCAN BARCODE")
+                            .font(.system(.headline, design: .monospaced).weight(.heavy))
+                            .foregroundColor(.black)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 56)
+                .background(camera.isScanning ? Color(red: 0.17, green: 0.14, blue: 0.07) : accentLime)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(camera.isScanning ? accentAmber : Color.clear, lineWidth: 2)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .background(Color(white: 0.11))
+            .accessibilityLabel(camera.isScanning ? "Stop scanning" : "Start scanning barcode")
+
+            // Secondary one-handed toolbar
             HStack(spacing: 8) {
                 Button(action: { camera.undo() }) {
                     Label("Undo", systemImage: "arrow.uturn.backward")
@@ -172,12 +206,6 @@ struct ScannerWorkspaceView: View {
                     .background(Color.white.opacity(0.14))
                     .clipShape(Capsule())
 
-                Button(action: { camera.togglePause() }) {
-                    Image(systemName: camera.paused ? "play.fill" : "pause.fill")
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel(camera.paused ? "Resume camera" : "Pause camera")
-
                 Button(action: { camera.clear() }) {
                     Image(systemName: "trash")
                         .foregroundColor(Color(red: 1.0, green: 0.54, blue: 0.50))
@@ -196,14 +224,16 @@ struct ScannerWorkspaceView: View {
                         .font(.system(.subheadline, design: .monospaced).weight(.bold))
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
-                        .background(accentLime)
-                        .foregroundColor(.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .foregroundColor(accentLime)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(accentLime, lineWidth: 1.5)
+                        )
                 }
                 .accessibilityLabel("Copy all scans to clipboard")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.bottom, 6)
             .background(Color(white: 0.11))
             .foregroundColor(.white)
 
@@ -263,33 +293,60 @@ struct ScannerWorkspaceView: View {
 
 private struct ArPolygonOverlay: View {
     let snapshot: FrameSnapshot
+    let isScanning: Bool
     let crosshairMode: Bool
 
     var body: some View {
         Canvas { ctx, size in
-            for obb in snapshot.obbs where obb.corners.count == 4 {
-                var path = Path()
-                path.move(to: CGPoint(x: CGFloat(obb.corners[0][0]) * size.width, y: CGFloat(obb.corners[0][1]) * size.height))
-                for i in 1..<4 {
-                    path.addLine(to: CGPoint(x: CGFloat(obb.corners[i][0]) * size.width, y: CGFloat(obb.corners[i][1]) * size.height))
+            let w = size.width
+            let h = size.height
+            guard w > 0, h > 0 else { return }
+
+            // AVCaptureVideoDataOutput delivers landscape 16:9 (1920x1080) sensor buffers while
+            // previewLayer uses .resizeAspectFill; match rotation + center-crop 1:1.
+            let isPortrait = h >= w
+            let dispW: CGFloat = isPortrait ? 1080 : 1920
+            let dispH: CGFloat = isPortrait ? 1920 : 1080
+            let scale = max(w / dispW, h / dispH)
+            let drawnW = dispW * scale
+            let drawnH = dispH * scale
+            let offsetX = (w - drawnW) * 0.5
+            let offsetY = (h - drawnH) * 0.5
+
+            func mapPoint(_ pt: [Float]) -> CGPoint {
+                let u = CGFloat(pt[0])
+                let v = CGFloat(pt[1])
+                let nx = isPortrait ? (1.0 - v) : u
+                let ny = isPortrait ? u : v
+                return CGPoint(x: offsetX + nx * drawnW, y: offsetY + ny * drawnH)
+            }
+
+            if isScanning {
+                for obb in snapshot.obbs.prefix(3) where obb.corners.count == 4 {
+                    var path = Path()
+                    path.move(to: mapPoint(obb.corners[0]))
+                    for i in 1..<4 {
+                        path.addLine(to: mapPoint(obb.corners[i]))
+                    }
+                    path.closeSubpath()
+                    ctx.stroke(path, with: .color(accentAmber.opacity(0.40)), lineWidth: 1.5)
                 }
-                path.closeSubpath()
-                ctx.stroke(path, with: .color(accentAmber.opacity(0.65)), lineWidth: 2)
             }
 
             for res in snapshot.results where res.polygon.count == 4 {
                 var path = Path()
-                path.move(to: CGPoint(x: CGFloat(res.polygon[0][0]) * size.width, y: CGFloat(res.polygon[0][1]) * size.height))
+                path.move(to: mapPoint(res.polygon[0]))
                 for i in 1..<4 {
-                    path.addLine(to: CGPoint(x: CGFloat(res.polygon[i][0]) * size.width, y: CGFloat(res.polygon[i][1]) * size.height))
+                    path.addLine(to: mapPoint(res.polygon[i]))
                 }
                 path.closeSubpath()
+                ctx.fill(path, with: .color(accentLime.opacity(0.14)))
                 ctx.stroke(path, with: .color(accentLime), lineWidth: 3.5)
             }
 
             if crosshairMode {
-                let cx = size.width * 0.5
-                let cy = size.height * 0.5
+                let cx = w * 0.5
+                let cy = h * 0.5
                 let r: CGFloat = 18
                 var cross = Path()
                 cross.move(to: CGPoint(x: cx - r, y: cy))
@@ -299,6 +356,7 @@ private struct ArPolygonOverlay: View {
                 ctx.stroke(cross, with: .color(accentLime), lineWidth: 2)
             }
         }
+        .clipped()
     }
 }
 

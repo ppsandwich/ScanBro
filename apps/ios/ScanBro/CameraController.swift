@@ -18,17 +18,17 @@ final class CameraController: NSObject, ObservableObject {
 
     private var activeDevice: AVCaptureDevice?
     private var bracketToggle = false
-    private var isPausedInternal = false
+    private var isPausedInternal = true
 
     @Published var scanText: String = ""
     @Published var scanCount: Int = 0
     @Published var canUndo: Bool = false
     @Published var canRedo: Bool = false
-    @Published var paused: Bool = false
+    @Published var isScanning: Bool = false
     @Published var xrayEnabled: Bool = false
     @Published var tapToPickMode: Bool = false
     @Published var crosshairMode: Bool = false
-    @Published var dedupPolicy: UInt8 = 0
+    @Published var dedupPolicy: UInt8 = 2
     @Published var snapshot: FrameSnapshot = .empty
     @Published var latestDecoded: DecodedItem?
     @Published var historyRecords: [HistoryRecord] = []
@@ -40,6 +40,9 @@ final class CameraController: NSObject, ObservableObject {
         super.init()
         lockHaptic.prepare()
         subtleHaptic.prepare()
+
+        bridge.setDedupPolicy(2, cooldownMs: 0)
+        bridge.setPaused(true)
 
         // Restore durable textarea buffer from offline SQLite across restarts
         let restored = historyStore.loadActiveBuffer()
@@ -64,10 +67,42 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    func togglePause() {
-        paused.toggle()
-        isPausedInternal = paused
-        bridge.setPaused(paused)
+    func toggleScan() {
+        if isScanning {
+            stopScanning(clearOverlay: true)
+        } else {
+            startScanning()
+        }
+    }
+
+    func startScanning() {
+        subtleHaptic.impactOccurred()
+        snapshot = .empty
+        bridge.setPaused(false)
+        isPausedInternal = false
+        isScanning = true
+    }
+
+    func stopScanning(clearOverlay: Bool) {
+        isPausedInternal = true
+        bridge.setPaused(true)
+        isScanning = false
+        resetCameraAdjustments()
+        if clearOverlay {
+            snapshot = .empty
+        }
+    }
+
+    private func resetCameraAdjustments() {
+        videoQueue.async { [weak self] in
+            guard let device = self?.activeDevice else { return }
+            try? device.lockForConfiguration()
+            device.setExposureTargetBias(0.0, completionHandler: nil)
+            if device.hasTorch {
+                device.torchMode = .off
+            }
+            device.unlockForConfiguration()
+        }
     }
 
     func toggleXRay() {
@@ -93,6 +128,7 @@ final class CameraController: NSObject, ObservableObject {
     func pickBarcode(_ item: DecodedItem) {
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         if bridge.appendManual(payload: item.payload, symbology: item.symbology, timestampMs: nowMs) {
+            stopScanning(clearOverlay: false)
             lockHaptic.impactOccurred()
             historyStore.recordScan(item, timestampMs: Int64(nowMs))
             latestDecoded = item
@@ -281,21 +317,26 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let iso = activeDevice?.iso ?? 200.0
         let report = bridge.processPixelBuffer(pixelBuffer, timestampMs: nowMs, meanLuma: 0.5, iso: iso)
-        applyDirectives(report)
+        if report.new_scans_appended > 0 {
+            isPausedInternal = true
+            bridge.setPaused(true)
+            resetCameraAdjustments()
+        } else {
+            applyDirectives(report)
+        }
         let snap = bridge.lastFrameSnapshot()
 
         let appendedText: String? = report.new_scans_appended > 0 ? bridge.copyText() : nil
 
         DispatchQueue.main.async {
-            self.snapshot = snap
             if let text = appendedText {
+                self.isScanning = false
+                self.snapshot = snap
                 self.lockHaptic.impactOccurred()
                 self.scanText = text.isEmpty ? "" : text + "\n"
                 self.scanCount = snap.buffer.count
                 self.canUndo = snap.buffer.can_undo
                 self.canRedo = snap.buffer.can_redo
-                self.paused = snap.buffer.paused
-                self.isPausedInternal = snap.buffer.paused
                 self.historyStore.saveActiveBuffer(text)
 
                 if let first = snap.results.first {
@@ -304,6 +345,8 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
                     self.historyRecords = self.historyStore.searchHistory("")
                     self.announceVoiceOver("Scanned \(first.symbology), \(first.payload)")
                 }
+            } else if self.isScanning {
+                self.snapshot = snap
             }
         }
     }

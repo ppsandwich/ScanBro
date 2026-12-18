@@ -306,6 +306,8 @@ pub fn decode_extracted_signal(
         let mut all_halves: Vec<Ean13Half> = Vec::new();
         let mut best_slice_norm: Option<(Vec<f32>, f32)> = None;
 
+        let mut slice_hits: Vec<RawDecode> = Vec::new();
+
         for s in 0..num_slices {
             let r = (s * (extracted.num_lines - 1)) / (num_slices - 1).max(1);
             // Average just 2 adjacent rows (zero keystone smear, gentle noise reduction)
@@ -327,15 +329,12 @@ pub fn decode_extracted_signal(
                 }
             }
 
-            // Ultra-fast Tier 1 E2E on each thin slice
+            // Ultra-fast Tier 1 E2E on each thin slice — collect consensus across slices
             for &prom in &[0.14f32, 0.085] {
                 let runs = extract_subpixel_runs(&thin_norm, prom);
                 if let Some(d) = decode_runs_tier1(&runs, opts) {
-                    return Some(Stage4Outcome {
-                        decode: d,
-                        tier: DecodeTier::Tier1E2e,
-                        polarity: extracted.detected_polarity,
-                    });
+                    slice_hits.push(d);
+                    break;
                 }
                 if opts.enable_ean_upc && prom > 0.10 {
                     all_halves.extend(extract_ean13_halves(&runs));
@@ -347,21 +346,65 @@ pub fn decode_extracted_signal(
             }
         }
 
-        // Spatial half-code stitch across all thin slices & 5 vertical bands
-        if depth != CascadeDepth::RealtimeFast && opts.enable_ean_upc {
-            if extracted.num_lines >= 8 {
-                for band in &extract_vertical_bands(extracted, 5) {
-                    let runs = extract_subpixel_runs(band, 0.12);
-                    if let Some(d) = decode_runs_tier1(&runs, opts) {
-                        return Some(Stage4Outcome {
-                            decode: d,
-                            tier: DecodeTier::Tier1E2e,
-                            polarity: extracted.detected_polarity,
-                        });
-                    }
+        // Also scan 5 vertical bands to gather consensus & halves
+        if depth != CascadeDepth::RealtimeFast && extracted.num_lines >= 8 {
+            for band in &extract_vertical_bands(extracted, 5) {
+                let runs = extract_subpixel_runs(band, 0.12);
+                if let Some(d) = decode_runs_tier1(&runs, opts) {
+                    slice_hits.push(d);
+                } else if opts.enable_ean_upc {
                     all_halves.extend(extract_ean13_halves(&runs));
                 }
             }
+        }
+
+        // Pick the payload with highest multi-slice agreement (eliminates single-slice noise flukes)
+        if !slice_hits.is_empty() {
+            let mut best_group: Option<(usize, RawDecode)> = None;
+            for cand in &slice_hits {
+                let count = slice_hits
+                    .iter()
+                    .filter(|h| h.symbology == cand.symbology && h.payload == cand.payload)
+                    .count();
+                let replace = match &best_group {
+                    None => true,
+                    Some((best_c, best_d)) => {
+                        count > *best_c
+                            || (count == *best_c && cand.confidence > best_d.confidence)
+                    }
+                };
+                if replace {
+                    best_group = Some((count, cand.clone()));
+                }
+            }
+
+            if let Some((agree_count, mut chosen)) = best_group {
+                if agree_count >= 2 {
+                    return Some(Stage4Outcome {
+                        decode: chosen,
+                        tier: DecodeTier::Tier1E2e,
+                        polarity: extracted.detected_polarity,
+                    });
+                } else if depth == CascadeDepth::PhotoRescue {
+                    return Some(Stage4Outcome {
+                        decode: chosen,
+                        tier: DecodeTier::Tier1E2e,
+                        polarity: extracted.detected_polarity,
+                    });
+                } else if chosen.confidence >= 0.70 {
+                    // Single-slice live video hit: cap confidence so Stage 5 requires multi-frame confirmation!
+                    chosen.confidence = chosen.confidence.min(0.74);
+                    return Some(Stage4Outcome {
+                        decode: chosen,
+                        tier: DecodeTier::Tier2HalfStitch,
+                        polarity: extracted.detected_polarity,
+                    });
+                }
+            }
+        }
+
+        // Spatial half-code stitch across all thin slices & 5 vertical bands
+        if depth != CascadeDepth::RealtimeFast && opts.enable_ean_upc {
             if all_halves.len() >= 2 {
                 if let Some(stitched) = stitch_ean13_halves(&all_halves, opts.upca_as_12_digits) {
                     return Some(Stage4Outcome {

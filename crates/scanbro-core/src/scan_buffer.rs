@@ -92,6 +92,10 @@ impl ScanBuffer {
 
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        if !paused {
+            // Explicit scan trigger clears hold-lock so intentional re-scans work immediately
+            self.held_value = None;
+        }
     }
 
     pub fn scan_count(&self) -> usize {
@@ -118,6 +122,21 @@ impl ScanBuffer {
                 *last_seen = now_ms;
             }
         }
+    }
+
+    /// Explicitly append a scan triggered by Photo Rescue or Tap-to-Pick even while live scanning is paused.
+    pub fn append_explicit(
+        &mut self,
+        value: String,
+        symbology: Symbology,
+        tier: DecodeTier,
+        now_ms: u64,
+    ) -> AppendOutcome {
+        let was_paused = self.paused;
+        self.paused = false;
+        let outcome = self.append_scan(value, symbology, tier, now_ms);
+        self.paused = was_paused;
+        outcome
     }
 
     /// Append a verified barcode scan according to the active deduplication policy.
